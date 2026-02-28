@@ -1,4 +1,5 @@
 env/
+.venv/
 data/hr_train.csv
 data/lr_test.csv
 data/lr_train.csv
