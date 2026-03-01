@@ -1,3 +1,5 @@
+# THIS IS THE BASED TRAINING SCRIPT, CREATE A NEW ONE FOR EACH MODEL USING THIS ONE AS THE BASE
+
 from sklearn.model_selection import KFold
 from sklearn.metrics import mean_squared_error, mean_absolute_error
 from scipy.stats import pearsonr
