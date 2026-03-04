@@ -6,10 +6,10 @@ from .preprocessing import normalize_adj_torch
 import torch.nn.functional as F
 
 
-class AGSRNet(nn.Module):
+class ChrisNet(nn.Module):
 
     def __init__(self, ks, args):
-        super(AGSRNet, self).__init__()
+        super(ChrisNet, self).__init__()
 
         self.lr_dim = args.lr_dim
         self.hr_dim = args.hr_dim
@@ -56,9 +56,9 @@ class Dense(nn.Module):
         return out
 
 
-class Discriminator(nn.Module):
+class TopologyAwareDiscriminator(nn.Module):
     def __init__(self, args):
-        super(Discriminator, self).__init__()
+        super(TopologyAwareDiscriminator, self).__init__()
         self.dense_1 = Dense(args.hr_dim, args.hr_dim, args)
         self.relu_1 = nn.ReLU(inplace=False)
         self.dense_2 = Dense(args.hr_dim, args.hr_dim, args)

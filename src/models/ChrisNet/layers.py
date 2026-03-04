@@ -49,6 +49,37 @@ class GSRLayer(nn.Module):
         return adj, torch.abs(X)
 
 
+class CommunityAwareSRLayer(nn.Module):
+    def __init__(self, hr_dim, k, rank):
+        super(CommunityAwareSRLayer, self).__init__()
+        self.gsr = GSRLayer(hr_dim)
+        self.hr_dim = hr_dim
+        self.k = k
+        self.rank = rank
+        self.Us = nn.ParameterList([nn.Parameter(torch.randn(hr_dim, rank)) for _ in range(k)])
+        self.Vs = nn.ParameterList([nn.Parameter(torch.randn(hr_dim, rank)) for _ in range(k)])
+        self.alphas = nn.Parameter(torch.ones(k) / k)
+
+    def forward(self, A, X, masks):
+        with torch.autograd.set_detect_anomaly(True):
+            adj, sym = self.gsr(A, X)
+
+            out_adj = adj.clone()
+            alpha = torch.softmax(self.alphas, dim=0)
+
+            for k in range(self.k):
+                W_k = self.Us[k] @ self.Vs[k].T
+                Z_k = adj * masks[k]
+                correction_k = (Z_k @ W_k) * masks[k]
+                out_adj = out_adj + alpha[k] * correction_k
+
+            X = torch.mm(out_adj, out_adj.t())
+            X = (X + X.t()) / 2
+            X = X.fill_diagonal_(1)
+        return out_adj, torch.abs(X)
+
+
+
 class GraphConvolution(nn.Module):
     """
     Simple GCN layer, similar to https://arxiv.org/abs/1609.02907
