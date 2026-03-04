@@ -1,8 +1,9 @@
+# Envs
 env/
 .venv/
-data/hr_train.csv
-data/lr_test.csv
-data/lr_train.csv
-data/sample_submission.csv
-src/__pycache__
-src/models/argsnet/__pycache__
+
+# Data folder
+data/*
+
+# __pycache__
+**/__pycache__

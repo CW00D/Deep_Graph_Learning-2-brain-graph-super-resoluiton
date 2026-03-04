@@ -17,7 +17,7 @@ from src.datasets import BrainDataset
 from src.utils.metrics import get_metrics, precompute_gt_centralities
 
 
-DEVICE = get_device()
+DEVICE, PIN_MEMORY = get_device()
 
 
 def run_3_fold_cross_validation(
@@ -25,7 +25,8 @@ def run_3_fold_cross_validation(
     lr_data: np.ndarray,
     hr_data: np.ndarray,
     random_state: int = 42,
-    get_final_metrics: bool = True
+    get_final_metrics: bool = True,
+    log_to_mlflow: bool = True
 ) -> None:
     """
     Perform 3-fold cross-validation training and evaluation.
@@ -37,6 +38,7 @@ def run_3_fold_cross_validation(
         random_state: Seed for reproducibility and KFold splitting
         get_final_metrics: If True, compute centrality-based metrics using
             precomputed GT
+        log_to_mlflow: Whether or not to trigger mlflow logging
     Returns:
         None
     """
@@ -51,18 +53,18 @@ def run_3_fold_cross_validation(
     batch_size = hyperparams["BATCH_SIZE"]
     weight_decay = hyperparams["WEIGHT_DECAY"]
 
-    # Set up mlflow
-    mlflow.set_experiment("DGBL-coursework")
-    model_name = model_cls.__name__     
-    title = f"{model_name}_bs-{batch_size}_Lr-{learning_rate}_Wd-{weight_decay}"
-
     if get_final_metrics:
         print("Precomputing GT centralities for all HR samples...")
         all_gt_centralities = precompute_gt_centralities(hr_data)
     else:
         all_gt_centralities = None
 
-    with mlflow.start_run(run_name=title) as run:
+    # Set up mlflow
+    if log_to_mlflow:
+        mlflow.set_experiment("DGBL-coursework")
+        name = model_cls.__name__     
+        title = f"{name}_bs-{batch_size}_Lr-{learning_rate}_Wd-{weight_decay}"
+        mlflow.start_run(run_name=title)
         mlflow.log_params({
             "batch_size": batch_size,
             "epochs": hyperparams["EPOCHS"],
@@ -71,63 +73,66 @@ def run_3_fold_cross_validation(
             "seed": random_state
         })
 
-        kf = KFold(n_splits=3, shuffle=True, random_state=random_state)
-        fold_metrics_list = []
-        output_mats_all_folds = []
-        val_indices_all_folds = []
+    kf = KFold(n_splits=3, shuffle=True, random_state=random_state)
+    fold_metrics_list = []
+    output_mats_all_folds = []
+    val_indices_all_folds = []
 
-        for fold, (train_idx, val_idx) in enumerate(kf.split(lr_data)):
-            print(f"\n===== Fold {fold} =====")
-            # split the data
-            X_train, X_val = lr_data[train_idx], lr_data[val_idx]
-            Y_train, Y_val = hr_data[train_idx], hr_data[val_idx]
+    for fold, (train_idx, val_idx) in enumerate(kf.split(lr_data)):
+        print(f"\n===== Fold {fold} =====")
+        # split the data
+        X_train, X_val = lr_data[train_idx], lr_data[val_idx]
+        Y_train, Y_val = hr_data[train_idx], hr_data[val_idx]
 
-            # initialize model per fold
-            model = model_cls().to(DEVICE)
+        # initialize model per fold
+        model = model_cls().to(DEVICE)
 
-            train_dataset = BrainDataset(X_train, Y_train)
-            val_dataset = BrainDataset(X_val, Y_val)
+        train_dataset = BrainDataset(X_train, Y_train)
+        val_dataset = BrainDataset(X_val, Y_val)
 
-            # train model and collect metrics
-            output_mats_arr = train_fold(
-                model,
-                train_dataset,
-                val_dataset,
-                hyperparams,
-                fold,
-                seed=random_state
-            )
+        # train model and collect metrics
+        output_mats_arr = train_fold(
+            model,
+            train_dataset,
+            val_dataset,
+            hyperparams,
+            fold,
+            seed=random_state
+        )
 
-            output_mats_all_folds.append(output_mats_arr)
-            val_indices_all_folds.append(val_idx)
+        output_mats_all_folds.append(output_mats_arr)
+        val_indices_all_folds.append(val_idx)
     
-        for fold, (output_mats_arr, val_idx) in enumerate(
-            zip(output_mats_all_folds, val_indices_all_folds)
-        ):
-            if get_final_metrics:
-                fold_gt_cache = [all_gt_centralities[i] for i in val_idx]
-            else:
-                fold_gt_cache = None
+    for fold, (output_mats_arr, val_idx) in enumerate(
+        zip(output_mats_all_folds, val_indices_all_folds)
+    ):
+        if get_final_metrics:
+            fold_gt_cache = [all_gt_centralities[i] for i in val_idx]
+        else:
+            fold_gt_cache = None
 
-            print(f"Calculating metrics for fold-{fold}")
-            fold_metrics = get_metrics(
-                output_mats_arr,
-                gt_centralities_cache=fold_gt_cache,
-                final_metrics=get_final_metrics
-            )
-            fold_metrics_list.append(fold_metrics)
-        
+        print(f"Calculating metrics for fold-{fold}")
+        fold_metrics = get_metrics(
+            output_mats_arr,
+            gt_centralities_cache=fold_gt_cache,
+            final_metrics=get_final_metrics
+        )
+        fold_metrics_list.append(fold_metrics)
+
+        if log_to_mlflow:
             # Log per-fold metrics
             for metric_name, value in fold_metrics.items():
                 mlflow.log_metric(f"fold{fold}_{metric_name}", value)
-        
-        # Aggregate mean ± std metrics across folds
+
+    # Aggregate mean ± std metrics across folds
+    if log_to_mlflow:
         for key in fold_metrics_list[0].keys():
             values = np.array([m[key] for m in fold_metrics_list])
             mean_val, std_val = np.mean(values), np.std(values)
             mlflow.log_metric(f"mean_{key}", mean_val)
             mlflow.log_metric(f"std_{key}", std_val)
             print(f"CV {key}: {mean_val:.5f} ± {std_val:.5f}")
+        mlflow.end_run()
 
 
 def train_fold(
@@ -136,7 +141,8 @@ def train_fold(
     val_dataset: Dataset,
     hyperparams: Dict[str, float],
     fold_id: int,
-    seed: int=42
+    seed: int = 42,
+    log_to_mlflow : bool = True
 ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
     """
     Train a model for one cross-validation fold.
@@ -152,6 +158,7 @@ def train_fold(
             - WEIGHT_DECAY
         fold_id: Current fold index
         seed: Random seed for DataLoader generator
+        log_to_mlflow: Whether or not to trigger mlflow logging
     Returns:
         val_mats_arr: List of (prediction_batch, ground_truth_batch)
             from the final validation epoch
@@ -164,13 +171,13 @@ def train_fold(
         batch_size=hyperparams["BATCH_SIZE"],
         shuffle=True,
         generator=g,
-        pin_memory=True
+        pin_memory=PIN_MEMORY
     )
     val_loader = DataLoader(
         val_dataset,
         batch_size=hyperparams["BATCH_SIZE"],
         shuffle=False,
-        pin_memory=True
+        pin_memory=PIN_MEMORY
     )
 
     optimizer = torch.optim.AdamW(
@@ -205,12 +212,13 @@ def train_fold(
 
         # log train metrics (mae, pcc, js_distance)
         train_metrics = get_metrics(train_mats_arr, final_metrics=False)
-        for metric_name, value in train_metrics.items():
-            mlflow.log_metric(
-                f"fold_{fold_id}_train_{metric_name}",
-                value,
-                step=epoch + 1
-            )
+        if log_to_mlflow:
+            for metric_name, value in train_metrics.items():
+                mlflow.log_metric(
+                    f"fold_{fold_id}_train_{metric_name}",
+                    value,
+                    step=epoch + 1
+                )
 
         # validation
         model.eval()
@@ -229,23 +237,29 @@ def train_fold(
 
         # log val metrics (mae, pcc, js_distance)
         val_metrics = get_metrics(val_mats_arr, final_metrics=False)
-        for metric_name, value in val_metrics.items():
-            mlflow.log_metric(
-                f"fold_{fold_id}_val_{metric_name}",
-                value,
-                step=epoch + 1
-            )
+        if log_to_mlflow:
+            for metric_name, value in val_metrics.items():
+                mlflow.log_metric(
+                    f"fold_{fold_id}_val_{metric_name}",
+                    value,
+                    step=epoch + 1
+                )
 
         print(
             f"Epoch {epoch + 1}: train_L1={avg_train:.5f} val_L1={avg_val:.5f}"
         )
         print(f"Train metrics: {train_metrics}")
         print(f"Validation metrics: {val_metrics}")
-        mlflow.log_metric(
-            f"fold_{fold_id}_train_loss",
-            avg_train,
-            step=epoch + 1
-        )
-        mlflow.log_metric(f"fold_{fold_id}_val_loss", avg_val, step=epoch + 1)
+        if log_to_mlflow:
+            mlflow.log_metric(
+                f"fold_{fold_id}_train_loss",
+                avg_train,
+                step=epoch + 1
+            )
+            mlflow.log_metric(
+                f"fold_{fold_id}_val_loss",
+                avg_val,
+                step=epoch + 1
+            )
 
     return val_mats_arr

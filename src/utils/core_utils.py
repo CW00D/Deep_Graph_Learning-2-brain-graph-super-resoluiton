@@ -40,16 +40,19 @@ def get_device(verbose: bool = True) -> torch.device:
     """
     if torch.cuda.is_available():
         device = torch.device("cuda")
+        pin_memory = True
         if verbose:
             print(f"Using CUDA device: {torch.cuda.get_device_name(0)}")
     elif torch.backends.mps.is_available():
         # For Apple Silicon
         device = torch.device("mps")
+        pin_memory = False
         if verbose:
             print("Using Apple Silicon MPS backend")
     else:
         device = torch.device("cpu")
+        pin_memory = False
         if verbose:
             print("Using CPU")
 
-    return device
+    return device, pin_memory
