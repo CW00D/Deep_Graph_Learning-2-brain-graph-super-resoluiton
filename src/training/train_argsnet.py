@@ -1,26 +1,27 @@
-from models.ArgsNet.preprocessing import pad_HR_adj
-from models.ArgsNet.model import AGSRNet, Discriminator, gaussian_noise_layer
-from sklearn.model_selection import KFold
-from sklearn.metrics import mean_squared_error, mean_absolute_error
-from scipy.stats import pearsonr
-from scipy.spatial.distance import jensenshannon
-import networkx as nx
-from MatrixVectorizer import MatrixVectorizer
-import numpy as np
-import pandas as pd
-import torch
-import torch.nn as nn
-from torch.utils.data import Dataset
-from torch.utils.data import DataLoader
-import mlflow
-from tqdm import tqdm
-import sys
-import os
-import random
+# File to train the argsnet model architecture as a baseline for evaluation
+
+# Standard Python library imports
 from types import SimpleNamespace
 
-# Add ArgsNet directory to path so we can import model & preprocessing
-sys.path.append(os.path.join(os.path.dirname(__file__), "ArgsNet"))
+# Third party imports
+import mlflow
+import networkx as nx
+import numpy as np
+import pandas as pd
+import random
+from scipy.stats import pearsonr
+from scipy.spatial.distance import jensenshannon
+from sklearn.metrics import mean_absolute_error
+from sklearn.model_selection import KFold
+import torch
+from torch import nn
+from torch.utils.data import Dataset
+
+# Local imports
+from src.matrix_vectorizer import MatrixVectorizer
+from src.models.argsnet.preprocessing import pad_HR_adj
+from src.models.argsnet.model import AGSRNet, Discriminator, gaussian_noise_layer
+
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print("Using device:", DEVICE)

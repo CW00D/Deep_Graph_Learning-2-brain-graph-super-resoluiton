@@ -5,4 +5,4 @@ data/lr_test.csv
 data/lr_train.csv
 data/sample_submission.csv
 src/__pycache__
-src/models/ArgsNet/__pycache__
+src/models/argsnet/__pycache__
