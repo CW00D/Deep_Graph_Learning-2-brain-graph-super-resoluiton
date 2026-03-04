@@ -14,14 +14,14 @@ class ChrisNet(nn.Module):
         self.lr_dim = args.lr_dim
         self.hr_dim = args.hr_dim
         self.hidden_dim = args.hidden_dim
-        self.layer = GSRLayer(self.hr_dim)
+        self.layer = CommunityAwareSRLayer(self.hr_dim, K=7, rank=16)
         self.net = GraphUnet(ks, self.lr_dim, self.hr_dim)
         self.gc1 = GraphConvolution(
             self.hr_dim, self.hidden_dim, 0, act=F.relu)
         self.gc2 = GraphConvolution(
             self.hidden_dim, self.hr_dim, 0, act=F.relu)
 
-    def forward(self, lr, lr_dim, hr_dim):
+    def forward(self, lr, lr_dim, hr_dim, masks):
         with torch.autograd.set_detect_anomaly(True):
 
             I = torch.eye(self.lr_dim).type(torch.FloatTensor)
@@ -29,7 +29,7 @@ class ChrisNet(nn.Module):
 
             self.net_outs, self.start_gcn_outs = self.net(A, I)
 
-            self.outputs, self.Z = self.layer(A, self.net_outs)
+            self.outputs, self.Z = self.layer(A, self.net_outs, masks)
 
             self.hidden1 = self.gc1(self.Z, self.outputs)
             self.hidden2 = self.gc2(self.hidden1, self.outputs)
