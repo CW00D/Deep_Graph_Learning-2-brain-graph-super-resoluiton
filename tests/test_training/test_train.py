@@ -4,7 +4,12 @@ from torch.utils.data import DataLoader
 
 from src.datasets import BrainDataset
 from src.models.dummy_model import DummyModel
-from src.training.train import train_fold, run_3_fold_cross_validation, DEVICE
+from src.training.train import (
+    run_3_fold_cross_validation,
+    train_fold,
+    train_model,
+    _train_step
+)
 from src.utils.core_utils import get_device
 from src.utils.metrics import get_metrics
 from src.utils.model_args import BaseModelArgs
@@ -139,3 +144,52 @@ def test_train_fold_with_final_metrics_centralities():
     assert isinstance(metrics_res, dict)
     for k, v in metrics_res.items():
         assert isinstance(v, (float, np.floating))
+
+
+def test_train_step_basic():
+    """Ensure _train_step runs and returns correct types and shapes."""
+    x = torch.rand((2, 16, 16), device=DEVICE)
+    y = torch.rand((2, 16, 16), device=DEVICE)
+    model = DummyModel(target_size=16).to(DEVICE)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    loss_fn = torch.nn.MSELoss()
+
+    pred, loss_val = _train_step(model, x, y, optimizer, loss_fn)
+
+    assert isinstance(pred, torch.Tensor)
+    assert pred.shape == y.shape
+    assert isinstance(loss_val, float)
+
+
+def test_train_model_runs_with_and_without_validation():
+    """Smoke test for train_model with optional validation."""
+    lr, hr = make_dummy_data(n_samples=4, lr_dim=16, hr_dim=16)
+    train_dataset = BrainDataset(lr, hr)
+    val_dataset = BrainDataset(lr, hr)
+    model_args = make_dummy_model_args(epochs=2)  # run 2 epochs for test
+
+    # Model without validation
+    model = DummyModel(target_size=16)
+    trained_model = train_model(
+        model,
+        train_dataset,
+        model_args,
+        loss_fn=torch.nn.MSELoss(),
+        val_dataset=None,
+        fold_id=0,
+        log_to_mlflow=False
+    )
+    assert isinstance(trained_model, DummyModel)
+
+    # Model with validation
+    model2 = DummyModel(target_size=16)
+    trained_model2 = train_model(
+        model2,
+        train_dataset,
+        model_args,
+        loss_fn=torch.nn.MSELoss(),
+        val_dataset=val_dataset,
+        fold_id=0,
+        log_to_mlflow=False
+    )
+    assert isinstance(trained_model2, DummyModel)

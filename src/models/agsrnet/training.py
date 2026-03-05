@@ -1,138 +1,28 @@
 # File to train the agsrnet model architecture as a baseline for evaluation
 
-# Standard Python library imports
-from dataclasses import dataclass
-
 # Third party imports
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
 # Local imports
-from src.datasets import load_data, BrainDataset
-from src.models.agsrnet.preprocessing import pad_HR_adj
+from src.datasets import BrainDataset
+from src.models.agsrnet.config import AGSRArgs
 from src.models.agsrnet.model import (
     AGSRNet,
     Discriminator,
     gaussian_noise_layer
 )
+from src.models.agsrnet.preprocessing import (
+    prepare_agsr_inputs,
+    prepare_tensors
+)
 from src.training.logging import log_metrics_fold
 from src.training.predict import predict
-from src.training.train import run_3_fold_cross_validation
-from src.utils.core_utils import get_device, set_seed
+from src.utils.core_utils import get_device
 from src.utils.metrics import get_metrics
-from src.utils.model_args import BaseModelArgs
-from src.utils.submission_utils import generate_submission
-
 
 DEVICE, PIN_MEMORY = get_device()
-
-@dataclass
-class AGSRArgs(BaseModelArgs):
-    lr: float = 1e-4
-    epochs: int = 1
-    lmbda: float = 16  # self-reconstruction loss weight
-    lr_dim: int = 160
-    hr_dim: int = 320  # padded 268 + 26*2
-    padding: int = 26
-    K: int = 2 # super-resolution factor
-    ks: list[float] = [0.9, 0.7, 0.6, 0.5]
-    hidden_dim: int = 320
-    mean_dense: float = 0.0
-    std_dense: float = 0.01
-    mean_gaussian: float = 0.0
-    std_gaussian: float = 0.0
-    batch_size: int = 1
-    weight_decay: float = 0.0
-
-
-def prepare_tensors(
-        lr_np: np.ndarray,
-        hr_np: np.ndarray,
-        args: AGSRArgs
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Convert numpy LR and HR arrays to PyTorch tensors on the correct device
-        and pad the HR tensor
-
-    Params:
-        lr_np: Low-resolution input array of shape (LR_dim, LR_dim)
-        hr_np: High-resolution target array of shape (center_dim, center_dim)
-        args: AGSRArgs containing padding and device info
-    Returns:
-        Tuple[torch.Tensor, torch.Tensor]:
-            lr_t: LR tensor, shape (LR_dim, LR_dim), float32, on DEVICE
-            padded_hr: Padded HR tensor, shape (HR_dim, HR_dim), float32,
-                on DEVICE
-    """
-    lr_t = torch.tensor(lr_np, dtype=torch.float32, device=DEVICE)
-    padded_hr = torch.tensor(
-        pad_HR_adj(hr_np, args.padding),
-        dtype=torch.float32,
-        device=DEVICE
-    )
-    return lr_t, padded_hr
-
-
-def compute_metrics(
-        model: torch.nn.Module,
-        dataset: BrainDataset,
-        args: AGSRArgs
-    ) -> dict[str, float]:
-    """
-    Compute evaluation metrics for a dataset using the generator model
-
-    Params:
-        model: Trained AGSRNet generator
-        dataset: BrainDataset containing LR-HR pairs
-        args: AGSRArgs with padding, lr_dim, hr_dim
-    Returns:
-        dict[str, float]: Computed metrics (e.g., MSE, PSNR) for the dataset
-    """
-    loader = DataLoader(
-        dataset,
-        batch_size=1,
-        shuffle=False,
-        pin_memory=PIN_MEMORY
-    )
-    model.eval()
-    mats_arr = []
-    with torch.no_grad():
-        for lr_np, hr_np in loader:
-            lr_t, padded_hr = prepare_tensors(
-                lr_np.squeeze(0).numpy(),
-                hr_np.squeeze(0).numpy(),
-                args
-            )
-            preds, _, _, _ = model(lr_t, args.lr_dim, args.hr_dim)
-            mats_arr.append((preds.unsqueeze(0), padded_hr.unsqueeze(0)))
-    return get_metrics(mats_arr, final_metrics=False)
-
-
-def prepare_agsr_inputs(
-    dataset: BrainDataset,
-    args: AGSRArgs
-) -> BrainDataset:
-    """
-    Prepare a BrainDataset for AGSRNet inference
-
-    Params:
-        dataset: Dataset containing LR-HR adjacency matrix pairs
-        args: Model configuration containing lr_dim, hr_dim, and padding
-
-    Returns:
-        BrainDataset: Dataset with tensors prepared for AGSRNet inference
-    """
-    prepared_data = []
-
-    for lr_np, hr_np in dataset:
-        lr_t, padded_hr = prepare_tensors(lr_np, hr_np, args)
-
-        prepared_data.append((lr_t.squeeze(0), padded_hr.squeeze(0)))
-
-    inputs, targets = zip(*prepared_data)    
-
-    return BrainDataset(torch.stack(inputs), torch.stack(targets))
 
 
 def _train_agsr_step(
@@ -163,7 +53,11 @@ def _train_agsr_step(
     bce_loss_fn = torch.nn.BCELoss()
 
     # Forward pass
-    model_outputs, net_outs, start_gcn_outs, _ = model(lr_t, args.lr_dim, args.hr_dim)
+    model_outputs, net_outs, start_gcn_outs, _ = model(
+        lr_t,
+        args.lr_dim,
+        args.hr_dim
+    )
 
     mse_loss = (
         args.lmbda * mse_loss_fn(net_outs, start_gcn_outs)
@@ -175,7 +69,10 @@ def _train_agsr_step(
     optimizerD.zero_grad()
     d_real = netD(model_outputs.detach())
     d_fake = netD(gaussian_noise_layer(padded_hr, args))
-    dc_loss = bce_loss_fn(d_real, torch.ones_like(d_real)) + bce_loss_fn(d_fake, torch.zeros_like(d_fake))
+    dc_loss = (
+        bce_loss_fn(d_real, torch.ones_like(d_real))
+        + bce_loss_fn(d_fake, torch.zeros_like(d_fake))
+    )
     dc_loss.backward()
     optimizerD.step()
 
@@ -317,6 +214,41 @@ def train_fold_agsr(
     return val_preds 
 
 
+def compute_metrics(
+        model: torch.nn.Module,
+        dataset: BrainDataset,
+        args: AGSRArgs
+    ) -> dict[str, float]:
+    """
+    Compute evaluation metrics for a dataset using the generator model
+
+    Params:
+        model: Trained AGSRNet generator
+        dataset: BrainDataset containing LR-HR pairs
+        args: AGSRArgs with padding, lr_dim, hr_dim
+    Returns:
+        dict[str, float]: Computed metrics (e.g., MSE, PSNR) for the dataset
+    """
+    loader = DataLoader(
+        dataset,
+        batch_size=1,
+        shuffle=False,
+        pin_memory=PIN_MEMORY
+    )
+    model.eval()
+    mats_arr = []
+    with torch.no_grad():
+        for lr_np, hr_np in loader:
+            lr_t, padded_hr = prepare_tensors(
+                lr_np.squeeze(0).numpy(),
+                hr_np.squeeze(0).numpy(),
+                args
+            )
+            preds, _, _, _ = model(lr_t, args.lr_dim, args.hr_dim)
+            mats_arr.append((preds.unsqueeze(0), padded_hr.unsqueeze(0)))
+    return get_metrics(mats_arr, final_metrics=False)
+
+
 def predict_from_arrays(
     model: torch.nn.Module,
     lr_arrays: np.ndarray,
@@ -376,7 +308,10 @@ def train_full_and_predict(
     Returns:
         np.ndarray: Predicted HR arrays, shape (N_test, center_dim, center_dim)
     """
-    full_train_dataset = BrainDataset(lr_train, hr_train)
+    full_train_dataset = BrainDataset(
+        torch.tensor(lr_train, dtype=torch.float32),
+        torch.tensor(hr_train, dtype=torch.float32)
+    )
 
     model = AGSRNet(model_args.ks, model_args)
 
@@ -393,31 +328,3 @@ def train_full_and_predict(
     hr_predictions = predict_from_arrays(model, lr_test, model_args)
 
     return hr_predictions
-
-
-if __name__ == "__main__":
-    SEED = 42
-    set_seed(SEED)
-
-    lr_train, hr_train = load_data()
-
-    run_3_fold_cross_validation(
-        train_fold_agsr,
-        AGSRNet,
-        AGSRArgs,
-        lr_train,
-        hr_train,
-        random_state=SEED
-    )
-
-    # --- Generate test submission ---
-    print("\n===== Generating Test Submission =====")
-    lr_test = load_data(hr_path=None, lr_path="data/lr_test.csv")
-
-    hr_predictions = train_full_and_predict(
-        lr_train,
-        hr_train,
-        lr_test,
-        AGSRArgs
-    )
-    generate_submission(hr_predictions, output_path="./submission.csv")

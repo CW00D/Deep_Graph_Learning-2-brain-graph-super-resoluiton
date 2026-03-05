@@ -20,7 +20,9 @@ def generate_submission(hr_predictions, output_path="./submission.csv"):
         None
     """
     hr_predictions = np.asarray(hr_predictions) # Make sure it is an array
-    n_samples, n_roi = hr_predictions.shape
+    n_samples, n_roi, n_roi2 = hr_predictions.shape
+    if n_roi != n_roi2:
+        raise ValueError("Matrices must be square")
     vec_len = n_roi * (n_roi - 1) // 2  # 35778
 
     pred_vecs = np.stack(

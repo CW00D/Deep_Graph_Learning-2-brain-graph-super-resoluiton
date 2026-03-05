@@ -1,7 +1,14 @@
-import torch
 import numpy as np
 import os
 import scipy.io
+import torch
+
+# Local imports
+from src.datasets import BrainDataset
+from src.models.agsrnet.config import AGSRArgs
+from src.utils.core_utils import get_device
+
+DEVICE, PIN_MEMORY = get_device()
 
 path = 'drive/My Drive/BRAIN_DATASET'
 roi_str = 'ROI_FC.mat'
@@ -85,3 +92,65 @@ def data():
     test_adj = np.concatenate((test_adj_1, test_adj_2), axis=0)
     test_labels = np.concatenate((test_labels_1, test_labels_2), axis=0)
     return subjects_adj, subjects_labels, test_adj, test_labels
+
+
+def prepare_tensors(
+        lr_np: np.ndarray | torch.Tensor,
+        hr_np: np.ndarray | torch.Tensor,
+        args: AGSRArgs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Convert numpy LR and HR arrays to PyTorch tensors on the correct device
+        (if not already) and pad the HR tensor
+
+    Params:
+        lr_np: Low-resolution input array of shape (LR_dim, LR_dim)
+        hr_np: High-resolution target array of shape (center_dim, center_dim)
+        args: AGSRArgs containing padding and device info
+    Returns:
+        Tuple[torch.Tensor, torch.Tensor]:
+            lr_t: LR tensor, shape (LR_dim, LR_dim), float32, on DEVICE
+            padded_hr: Padded HR tensor, shape (HR_dim, HR_dim), float32,
+                on DEVICE
+    """
+    if isinstance(lr_np, np.ndarray):
+        lr_t = torch.tensor(lr_np, dtype=torch.float32, device=DEVICE)
+    else:
+        lr_t = lr_np
+
+    if isinstance(hr_np, torch.Tensor):
+        hr_np = hr_np.cpu().numpy()
+
+    padded_hr = torch.tensor(
+        pad_HR_adj(hr_np, args.padding),
+        dtype=torch.float32,
+        device=DEVICE
+    )
+
+    return lr_t, padded_hr
+
+
+def prepare_agsr_inputs(
+    dataset: BrainDataset,
+    args: AGSRArgs
+) -> BrainDataset:
+    """
+    Prepare a BrainDataset for AGSRNet inference
+
+    Params:
+        dataset: Dataset containing LR-HR adjacency matrix pairs
+        args: Model configuration containing lr_dim, hr_dim, and padding
+
+    Returns:
+        BrainDataset: Dataset with tensors prepared for AGSRNet inference
+    """
+    prepared_data = []
+
+    for lr_np, hr_np in dataset:
+        lr_t, padded_hr = prepare_tensors(lr_np, hr_np, args)
+
+        prepared_data.append((lr_t.squeeze(0), padded_hr.squeeze(0)))
+
+    inputs, targets = zip(*prepared_data)    
+
+    return BrainDataset(torch.stack(inputs), torch.stack(targets))
