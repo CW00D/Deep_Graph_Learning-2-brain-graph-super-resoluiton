@@ -1,0 +1,27 @@
+stages:
+  - test
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  PYTHONPATH: "$CI_PROJECT_DIR"
+
+cache:
+  paths:
+    - .cache/pip
+
+test:
+  stage: test
+  image: python:3.12
+  before_script:
+    - python -m pip install --upgrade pip
+    - pip install -r cpu_requirements.txt
+    - pip install pytest
+  script:
+    - pytest --junitxml=tests/reports/junit.xml tests/
+  artifacts:
+    when: always
+    paths:
+      - tests/reports/junit.xml
+    reports:
+      junit: tests/reports/junit.xml
+    expire_in: 1 week
