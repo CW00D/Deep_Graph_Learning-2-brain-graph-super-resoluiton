@@ -1,9 +1,4 @@
-# Envs
 env/
 .venv/
-
-# Data folder
 data/*
-
-# __pycache__
 **/__pycache__

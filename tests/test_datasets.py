@@ -6,9 +6,6 @@ import torch
 from src.datasets import BrainDataset, load_data, _reconstruct_matrices
 from src.matrix_vectorizer import MatrixVectorizer
 
-# ----------------------------
-# BrainDataset tests
-# ----------------------------
 
 def test_brain_dataset_length_and_getitem():
     data = torch.randn(5, 160, 160)
@@ -37,9 +34,6 @@ def test_brain_dataset_invalid_type_raises():
     with pytest.raises(TypeError):
         BrainDataset(data, labels)
 
-# ----------------------------
-# _reconstruct_matrices tests
-# ----------------------------
 
 def test_reconstruct_matrices_calls_anti_vectorize(monkeypatch):
     vectors = np.random.randn(2, 10)
@@ -57,9 +51,6 @@ def test_reconstruct_matrices_calls_anti_vectorize(monkeypatch):
     assert matrices.shape == (2, dim, dim)
     assert len(called) == 2  # called for each sample
 
-# ----------------------------
-# load_data tests
-# ----------------------------
 
 def test_load_data_reads_csv(tmp_path, monkeypatch):
     # create dummy CSVs

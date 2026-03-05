@@ -8,7 +8,9 @@ DEVICE, PIN_MEMORY = get_device()
 
 
 def test_dummy_model_output_shape():
-    """Test that DummyModel outputs correct shape"""
+    """
+    Test that DummyModel outputs correct shape
+    """
     model = DummyModel(target_size=16)
     x = torch.rand((2, 8, 8))  # batch_size=2, 8x8 matrices
     y = model(x)
@@ -17,7 +19,9 @@ def test_dummy_model_output_shape():
 
 @pytest.mark.parametrize("device", [torch.device("cpu"), DEVICE])
 def test_dummy_model_device(device):
-    """Test that DummyModel runs on CPU or DEVICE correctly"""
+    """
+    Test that DummyModel runs on CPU or DEVICE correctly
+    """
     model = DummyModel(target_size=16).to(device)
     x = torch.rand((2, 8, 8), device=device)
     y = model(x)
@@ -28,7 +32,9 @@ def test_dummy_model_device(device):
 
 
 def test_dummy_model_symmetry():
-    """Test that DummyModel output is symmetric"""
+    """
+    Test that DummyModel output is symmetric
+    """
     model = DummyModel(target_size=8)
     x = torch.rand((1, 4, 4))
     y = model(x)
@@ -38,7 +44,9 @@ def test_dummy_model_symmetry():
 
 
 def test_dummy_model_relu():
-    """Test that DummyModel output is non-negative (ReLU applied)"""
+    """
+    Test that DummyModel output is non-negative (ReLU applied)
+    """
     model = DummyModel(target_size=8)
     x = torch.rand((1, 4, 4)) - 0.5  # include negative values
     y = model(x)
@@ -46,7 +54,9 @@ def test_dummy_model_relu():
 
 
 def test_dummy_model_input_validation():
-    """Test that DummyModel raises ValueError if input shape is wrong"""
+    """
+    Test that DummyModel raises ValueError if input shape is wrong
+    """
     model = DummyModel(target_size=8)
     x = torch.rand((4, 4))  # missing batch dim
     with pytest.raises(ValueError):
@@ -54,7 +64,9 @@ def test_dummy_model_input_validation():
 
 
 def test_dummy_model_batch_size_one():
-    """Test that DummyModel works with batch_size=1"""
+    """
+    Test that DummyModel works with batch_size=1
+    """
     model = DummyModel(target_size=8)
     x = torch.rand((1, 5, 5))
     y = model(x)

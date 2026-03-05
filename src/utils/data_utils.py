@@ -6,6 +6,7 @@ import pandas as pd
 def check_for_negatives(df: pd.DataFrame) -> None:
     """
     This function checks if any column contains negative values
+
     Params:
         df: Input DataFrame to inspect
     Returns:
@@ -22,7 +23,8 @@ def check_for_negatives(df: pd.DataFrame) -> None:
 def check_for_nan(df: pd.DataFrame) -> None:
     """
     This function checks if any column contains NaN values
-    Args:
+
+    Params:
         df: Input DataFrame to inspect
     Returns:
         None

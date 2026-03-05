@@ -8,6 +8,7 @@ from src.utils import metrics
 def _make_small_graph_pair():
     """
     Create a small pair of adjacency matrices for testing
+
     Returns:
         pred_mat, gt_mat: np.ndarray of shape (3,3)
     """
@@ -80,8 +81,8 @@ def test_get_metrics_requires_cache_when_final_true():
 
 def test_get_metrics_with_larger_graph():
     """
-    Test get_metrics with a slightly larger 5x5 graph to ensure
-    centrality MAEs are non-negative.
+    Test get_metrics with a slightly larger 5x5 graph to ensure centrality MAEs
+        are non-negative
     """
     # Construct a simple 5-node undirected graph
     pred_mat = np.array([

@@ -8,7 +8,7 @@ from src.utils.core_utils import get_device, set_seed
 
 def test_set_seed_reproducibility():
     """
-    Test that set_seed makes random, numpy, and torch reproducible.
+    Test that set_seed makes random, numpy, and torch reproducible
     """
     seed = 42
     set_seed(seed)
