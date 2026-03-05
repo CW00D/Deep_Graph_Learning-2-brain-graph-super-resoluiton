@@ -1,4 +1,4 @@
-# File to train the argsnet model architecture as a baseline for evaluation
+# File to train the agsrnet model architecture as a baseline for evaluation
 
 # Standard Python library imports
 from dataclasses import dataclass
@@ -10,8 +10,8 @@ from torch.utils.data import DataLoader
 
 # Local imports
 from src.datasets import load_data, BrainDataset
-from src.models.argsnet.preprocessing import pad_HR_adj
-from src.models.argsnet.model import (
+from src.models.agsrnet.preprocessing import pad_HR_adj
+from src.models.agsrnet.model import (
     AGSRNet,
     Discriminator,
     gaussian_noise_layer
