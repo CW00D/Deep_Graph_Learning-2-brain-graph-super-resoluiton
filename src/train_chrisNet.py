@@ -15,9 +15,12 @@ from torch.utils.data import Dataset
 from torch.utils.data import DataLoader
 import mlflow
 from tqdm import tqdm
+import time
 import sys
 import os
 import random
+
+os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 from types import SimpleNamespace
 
 # Add ArgsNet directory to path so we can import model & preprocessing
@@ -172,6 +175,19 @@ def precompute_gt_centralities(hr_data):
     return gt_cache
 
 
+def precompute_gt_topology(hr_data, padding):
+    """Compute topology features for each GT HR matrix once before training."""
+    from models.ChrisNet.model import to_networkx, compute_topo_features
+    from models.ChrisNet.preprocessing import pad_HR_adj
+    topos = []
+    for i in tqdm(range(len(hr_data)), desc="Precomputing GT topology", leave=False):
+        padded = torch.from_numpy(pad_HR_adj(hr_data[i], padding)).type(torch.FloatTensor)
+        G = to_networkx(padded)
+        swi, ge, q = compute_topo_features(G)
+        topos.append(torch.tensor([swi, ge, q], dtype=torch.float32))
+    return topos
+
+
 def precompute_masks(A_lr, K, threshold_percentile=80, seed=42):
     """
     Given a single LR adjacency matrix (160×160),
@@ -253,7 +269,7 @@ def make_agsr_args():
     """Create args namespace for AGSR-Net with requested hyperparameters."""
     return SimpleNamespace(
         lr=0.0001,
-        epochs=1,
+        epochs=20,
         lmbda=16,        # self-reconstruction loss weight
         lr_dim=160,
         hr_dim=320,       # 268 + 26*2 = 320
@@ -345,16 +361,21 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
     bce_loss_fn = nn.BCELoss()
 
     ks = [0.9, 0.7, 0.6, 0.5]
-    model = ChrisNet(ks, args)
-    netD = TopologyAwareDiscriminator(args)
+    model = ChrisNet(ks, args).to(DEVICE)
+    netD = TopologyAwareDiscriminator(args).to(DEVICE)
 
     optimizerG = torch.optim.Adam(model.parameters(), lr=args.lr)
     optimizerD = torch.optim.Adam(netD.parameters(), lr=args.lr)
 
-    train_masks = [precompute_masks(X_train[i], K=7) for i in range(len(X_train))]
-    val_masks   = [precompute_masks(X_val[i],   K=7) for i in range(len(X_val))]
+    print(f"  Precomputing train masks ({len(X_train)} subjects)...")
+    train_masks = [precompute_masks(X_train[i], K=7) for i in tqdm(range(len(X_train)), leave=False)]
+    print(f"  Precomputing val masks ({len(X_val)} subjects)...")
+    val_masks   = [precompute_masks(X_val[i],   K=7) for i in tqdm(range(len(X_val)), leave=False)]
+    print(f"  Precomputing GT topology ({len(Y_train)} train subjects)...")
+    train_gt_topos = precompute_gt_topology(Y_train, args.padding)
 
     for epoch in range(args.epochs):
+        t0 = time.time()
         with torch.autograd.set_detect_anomaly(True):
             epoch_loss = []
             epoch_error = []
@@ -363,7 +384,7 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
             indices = np.arange(len(X_train))
             np.random.shuffle(indices)
 
-            for idx in indices:
+            for idx in tqdm(indices, desc=f"Fold {fold_id} Epoch {epoch+1}/{args.epochs}", leave=False):
                 lr_np = X_train[idx]
                 hr_np = Y_train[idx]
 
@@ -371,13 +392,14 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
                 optimizerG.zero_grad()
 
                 padded_hr_np = pad_HR_adj(hr_np, args.padding)
-                lr_t = torch.from_numpy(lr_np).type(torch.FloatTensor)
-                padded_hr = torch.from_numpy(padded_hr_np).type(torch.FloatTensor)
+                lr_t = torch.from_numpy(lr_np).float().to(DEVICE)
+                padded_hr = torch.from_numpy(padded_hr_np).float().to(DEVICE)
 
                 eig_val_hr, U_hr = torch.linalg.eigh(padded_hr)
 
+                masks_d = [m.to(DEVICE) for m in train_masks[idx]]
                 model_outputs, net_outs, start_gcn_outs, layer_outs = model(
-                    lr_t, args.lr_dim, args.hr_dim, train_masks[idx])
+                    lr_t, args.lr_dim, args.hr_dim, masks_d)
 
                 mse_loss = (args.lmbda * mse_loss_fn(net_outs, start_gcn_outs)
                             + mse_loss_fn(model.layer.gsr.weights, U_hr)
@@ -388,20 +410,21 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
                 # Discriminator step
                 real_data = model_outputs.detach()
                 fake_data = gaussian_noise_layer(padded_hr, args)
+                gt_topo = train_gt_topos[idx]
 
-                d_real = netD(real_data)
-                d_fake = netD(fake_data)
+                d_real = netD(real_data)                        # model output — compute topo fresh
+                d_fake = netD(fake_data, topo=gt_topo)         # GT — use cached topo
 
-                dc_loss_real = bce_loss_fn(d_real, torch.ones(args.hr_dim, 1))
-                dc_loss_fake = bce_loss_fn(d_fake, torch.zeros(args.hr_dim, 1))
+                dc_loss_real = bce_loss_fn(d_real, torch.ones(1, 1, device=DEVICE))
+                dc_loss_fake = bce_loss_fn(d_fake, torch.zeros(1, 1, device=DEVICE))
                 dc_loss = dc_loss_real + dc_loss_fake
 
                 dc_loss.backward()
                 optimizerD.step()
 
                 # Generator step
-                d_fake = netD(gaussian_noise_layer(padded_hr, args))
-                gen_loss = bce_loss_fn(d_fake, torch.ones(args.hr_dim, 1))
+                d_fake = netD(gaussian_noise_layer(padded_hr, args), topo=gt_topo)
+                gen_loss = bce_loss_fn(d_fake, torch.ones(1, 1, device=DEVICE))
                 generator_loss = gen_loss + mse_loss
                 generator_loss.backward()
                 optimizerG.step()
@@ -419,9 +442,9 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
                 for t_idx in range(len(X_train)):
                     lr_np_t = X_train[t_idx]
                     hr_np_t = Y_train[t_idx]
-                    lr_t_t = torch.from_numpy(lr_np_t).type(torch.FloatTensor)
-                    padded_hr_t = torch.from_numpy(pad_HR_adj(hr_np_t, args.padding)).type(torch.FloatTensor)
-                    preds_t, _, _, _ = model(lr_t_t, args.lr_dim, args.hr_dim, train_masks[t_idx])
+                    lr_t_t = torch.from_numpy(lr_np_t).float().to(DEVICE)
+                    padded_hr_t = torch.from_numpy(pad_HR_adj(hr_np_t, args.padding)).float().to(DEVICE)
+                    preds_t, _, _, _ = model(lr_t_t, args.lr_dim, args.hr_dim, [m.to(DEVICE) for m in train_masks[t_idx]])
                     train_mats_arr.append((preds_t.unsqueeze(0), padded_hr_t.unsqueeze(0)))
 
             train_metrics = get_metrics(train_mats_arr, final_metrics=False)
@@ -434,9 +457,9 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
                 for v_idx in range(len(X_val)):
                     lr_np_v = X_val[v_idx]
                     hr_np_v = Y_val[v_idx]
-                    lr_t_v = torch.from_numpy(lr_np_v).type(torch.FloatTensor)
-                    padded_hr_v = torch.from_numpy(pad_HR_adj(hr_np_v, args.padding)).type(torch.FloatTensor)
-                    preds_v, _, _, _ = model(lr_t_v, args.lr_dim, args.hr_dim, val_masks[v_idx])
+                    lr_t_v = torch.from_numpy(lr_np_v).float().to(DEVICE)
+                    padded_hr_v = torch.from_numpy(pad_HR_adj(hr_np_v, args.padding)).float().to(DEVICE)
+                    preds_v, _, _, _ = model(lr_t_v, args.lr_dim, args.hr_dim, [m.to(DEVICE) for m in val_masks[v_idx]])
                     val_mats_arr_epoch.append((preds_v.unsqueeze(0), padded_hr_v.unsqueeze(0)))
 
             val_metrics = get_metrics(val_mats_arr_epoch, final_metrics=False)
@@ -448,7 +471,7 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
             avg_train = avg_error
             avg_val = val_metrics['mae']
 
-            print(f"Epoch {epoch + 1}: train_L1={avg_train:.5f} val_L1={avg_val:.5f}")
+            print(f"Epoch {epoch + 1}/{args.epochs} [{time.time()-t0:.1f}s]: train_L1={avg_train:.5f} val_L1={avg_val:.5f}")
             print(
                 f"  Train - MAE={train_metrics['mae']:.5f} PCC={train_metrics['pcc']:.5f} JS={train_metrics['js_distance']:.5f}")
             print(
@@ -464,11 +487,11 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
             lr_np = X_val[idx]
             hr_np = Y_val[idx]
 
-            lr_t = torch.from_numpy(lr_np).type(torch.FloatTensor)
+            lr_t = torch.from_numpy(lr_np).float().to(DEVICE)
             padded_hr_np = pad_HR_adj(hr_np, args.padding)
-            padded_hr = torch.from_numpy(padded_hr_np).type(torch.FloatTensor)
+            padded_hr = torch.from_numpy(padded_hr_np).float().to(DEVICE)
 
-            preds, _, _, _ = model(lr_t, args.lr_dim, args.hr_dim, val_masks[idx])
+            preds, _, _, _ = model(lr_t, args.lr_dim, args.hr_dim, [m.to(DEVICE) for m in val_masks[idx]])
 
             # Store as (pred, gt) with batch dim=1 for get_metrics compatibility
             val_mats_arr.append((preds.unsqueeze(0), padded_hr.unsqueeze(0)))
@@ -523,19 +546,25 @@ def train_full_and_predict(lr_train, hr_train, lr_test, seed=42):
     bce_loss_fn = nn.BCELoss()
 
     ks = [0.9, 0.7, 0.6, 0.5]
-    model = AGSRNet(ks, agsr_args)
-    netD = Discriminator(agsr_args)
+    model = ChrisNet(ks, agsr_args).to(DEVICE)
+    netD = TopologyAwareDiscriminator(agsr_args).to(DEVICE)
 
     optimizerG = torch.optim.Adam(model.parameters(), lr=agsr_args.lr)
     optimizerD = torch.optim.Adam(netD.parameters(), lr=agsr_args.lr)
 
+    print(f"  Precomputing train masks ({len(lr_train)} subjects)...")
+    all_masks = [precompute_masks(lr_train[i], K=7) for i in tqdm(range(len(lr_train)), leave=False)]
+    print(f"  Precomputing GT topology ({len(hr_train)} subjects)...")
+    all_gt_topos = precompute_gt_topology(hr_train, agsr_args.padding)
+
     for epoch in range(agsr_args.epochs):
+        t0 = time.time()
         with torch.autograd.set_detect_anomaly(True):
             indices = np.arange(len(lr_train))
             np.random.shuffle(indices)
 
             epoch_loss = []
-            for idx in indices:
+            for idx in tqdm(indices, desc=f"Full train Epoch {epoch+1}/{agsr_args.epochs}", leave=False):
                 lr_np = lr_train[idx]
                 hr_np = hr_train[idx]
 
@@ -543,51 +572,54 @@ def train_full_and_predict(lr_train, hr_train, lr_test, seed=42):
                 optimizerG.zero_grad()
 
                 padded_hr_np = pad_HR_adj(hr_np, agsr_args.padding)
-                lr_t = torch.from_numpy(lr_np).type(torch.FloatTensor)
-                padded_hr = torch.from_numpy(padded_hr_np).type(torch.FloatTensor)
+                lr_t = torch.from_numpy(lr_np).float().to(DEVICE)
+                padded_hr = torch.from_numpy(padded_hr_np).float().to(DEVICE)
 
                 eig_val_hr, U_hr = torch.linalg.eigh(padded_hr)
 
+                masks_d = [m.to(DEVICE) for m in all_masks[idx]]
                 model_outputs, net_outs, start_gcn_outs, layer_outs = model(
-                    lr_t, agsr_args.lr_dim, agsr_args.hr_dim)
+                    lr_t, agsr_args.lr_dim, agsr_args.hr_dim, masks_d)
 
                 mse_loss = (agsr_args.lmbda * mse_loss_fn(net_outs, start_gcn_outs)
-                            + mse_loss_fn(model.layer.weights, U_hr)
+                            + mse_loss_fn(model.layer.gsr.weights, U_hr)
                             + mse_loss_fn(model_outputs, padded_hr))
 
                 real_data = model_outputs.detach()
                 fake_data = gaussian_noise_layer(padded_hr, agsr_args)
+                gt_topo = all_gt_topos[idx]
 
-                d_real = netD(real_data)
-                d_fake = netD(fake_data)
+                d_real = netD(real_data)                             # model output — compute topo fresh
+                d_fake = netD(fake_data, topo=gt_topo)              # GT — use cached topo
 
-                dc_loss_real = bce_loss_fn(d_real, torch.ones(agsr_args.hr_dim, 1))
-                dc_loss_fake = bce_loss_fn(d_fake, torch.zeros(agsr_args.hr_dim, 1))
+                dc_loss_real = bce_loss_fn(d_real, torch.ones(1, 1, device=DEVICE))
+                dc_loss_fake = bce_loss_fn(d_fake, torch.zeros(1, 1, device=DEVICE))
                 dc_loss = dc_loss_real + dc_loss_fake
 
                 dc_loss.backward()
                 optimizerD.step()
 
-                d_fake = netD(gaussian_noise_layer(padded_hr, agsr_args))
-                gen_loss = bce_loss_fn(d_fake, torch.ones(agsr_args.hr_dim, 1))
+                d_fake = netD(gaussian_noise_layer(padded_hr, agsr_args), topo=gt_topo)
+                gen_loss = bce_loss_fn(d_fake, torch.ones(1, 1, device=DEVICE))
                 generator_loss = gen_loss + mse_loss
                 generator_loss.backward()
                 optimizerG.step()
 
                 epoch_loss.append(generator_loss.item())
 
-            print(f"[Full train] Epoch {epoch + 1}/{agsr_args.epochs}  loss={np.mean(epoch_loss):.5f}")
+            print(f"[Full train] Epoch {epoch + 1}/{agsr_args.epochs} [{time.time()-t0:.1f}s]  loss={np.mean(epoch_loss):.5f}")
 
     # Predict on test set
     model.eval()
     padding = agsr_args.padding
     n_test = len(lr_test)
     hr_predictions = np.zeros((n_test, 268, 268), dtype=np.float32)
+    test_masks = [precompute_masks(lr_test[i], K=7) for i in range(n_test)]
 
     with torch.no_grad():
         for i in range(n_test):
-            lr_t = torch.from_numpy(lr_test[i]).type(torch.FloatTensor)
-            preds, _, _, _ = model(lr_t, agsr_args.lr_dim, agsr_args.hr_dim)
+            lr_t = torch.from_numpy(lr_test[i]).float().to(DEVICE)
+            preds, _, _, _ = model(lr_t, agsr_args.lr_dim, agsr_args.hr_dim, [m.to(DEVICE) for m in test_masks[i]])
             pred_np = preds.detach().cpu().numpy()
             # Extract center 268x268 from padded 320x320
             hr_predictions[i] = pred_np[padding:padding + 268, padding:padding + 268]

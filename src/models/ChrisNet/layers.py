@@ -33,7 +33,7 @@ class GSRLayer(nn.Module):
             eig_val_lr, U_lr = torch.linalg.eigh(lr, UPLO='U')
 
             # U_lr = torch.abs(U_lr)
-            eye_mat = torch.eye(lr_dim).type(torch.FloatTensor)
+            eye_mat = torch.eye(lr_dim, device=lr.device, dtype=torch.float32)
             s_d = torch.cat((eye_mat, eye_mat), 0)
 
             a = torch.matmul(self.weights, s_d)
@@ -57,7 +57,7 @@ class CommunityAwareSRLayer(nn.Module):
         self.k = k
         self.rank = rank
         self.Us = nn.ParameterList([nn.Parameter(torch.randn(hr_dim, rank)) for _ in range(k)])
-        self.Vs = nn.ParameterList([nn.Parameter(torch.randn(hr_dim, rank)) for _ in range(k)])
+        self.Vs = nn.ParameterList([nn.Parameter(torch.zeros(hr_dim, rank)) for _ in range(k)])
         self.alphas = nn.Parameter(torch.ones(k) / k)
 
     def forward(self, A, X, masks):

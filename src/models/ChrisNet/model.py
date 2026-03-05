@@ -28,8 +28,8 @@ class ChrisNet(nn.Module):
     def forward(self, lr, lr_dim, hr_dim, masks):
         with torch.autograd.set_detect_anomaly(True):
 
-            I = torch.eye(self.lr_dim).type(torch.FloatTensor)
-            A = normalize_adj_torch(lr).type(torch.FloatTensor)
+            I = torch.eye(self.lr_dim, device=lr.device, dtype=torch.float32)
+            A = normalize_adj_torch(lr)
 
             self.net_outs, self.start_gcn_outs = self.net(A, I)
 
@@ -115,21 +115,21 @@ class TopologyAwareDiscriminator(nn.Module):
         self.dense_3 = Dense(args.hr_dim, 1, args)
         self.sigmoid = nn.Sigmoid()
 
-    def forward(self, inputs):
+    def forward(self, inputs, topo=None):
         np.random.seed(1)
         torch.manual_seed(1)
-        with torch.no_grad():
-            G = to_networkx(inputs)
-            swi, ge, q = compute_topo_features(G)
-            topology_measures = torch.tensor([swi, ge, q], dtype=torch.float32)
-        
-        x = torch.cat([inputs.flatten(), topology_measures]) #(hr_dim² + 3,)
+        if topo is None:
+            with torch.no_grad():
+                G = to_networkx(inputs)
+                swi, ge, q = compute_topo_features(G)
+                topo = torch.tensor([swi, ge, q], dtype=torch.float32)
+
+        x = torch.cat([inputs.flatten(), topo.to(inputs.device)]).unsqueeze(0)  # (1, hr_dim²+3)
         dc_den1 = self.relu_1(self.dense_1(x))
         dc_den2 = self.relu_2(self.dense_2(dc_den1))
-        output = dc_den2
         output = self.dense_3(dc_den2)
         output = self.sigmoid(output)
-        return torch.abs(output)
+        return torch.abs(output)  # (1, 1)
 
 
 def gaussian_noise_layer(input_layer, args):
