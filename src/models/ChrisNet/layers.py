@@ -57,7 +57,7 @@ class CommunityAwareSRLayer(nn.Module):
         self.k = k
         self.rank = rank
         self.Us = nn.ParameterList([nn.Parameter(torch.randn(hr_dim, rank)) for _ in range(k)])
-        self.Vs = nn.ParameterList([nn.Parameter(torch.zeros(hr_dim, rank)) for _ in range(k)])
+        self.Vs = nn.ParameterList([nn.Parameter(torch.randn(hr_dim, rank) * 0.001) for _ in range(k)])
         self.alphas = nn.Parameter(torch.ones(k) / k)
 
     def forward(self, A, X, masks):

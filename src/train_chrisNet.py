@@ -1,6 +1,6 @@
 import community as louvain
 from models.ChrisNet.preprocessing import pad_HR_adj
-from models.ChrisNet.model import ChrisNet, TopologyAwareDiscriminator, gaussian_noise_layer
+from models.ChrisNet.model import ChrisNet, StandardDiscriminator, TopologyAwareDiscriminator, gaussian_noise_layer
 from sklearn.model_selection import KFold
 from sklearn.metrics import mean_squared_error, mean_absolute_error
 from scipy.stats import pearsonr
@@ -266,10 +266,21 @@ def _compute_metricts_one_graph(pred_mat, gt_mat, mae_bc, mae_ec, mae_pc, pred_1
 
 
 def make_agsr_args():
-    """Create args namespace for AGSR-Net with requested hyperparameters."""
+    """Create args namespace for AGSR-Net with requested hyperparameters.
+
+    variant options:
+      "full"           - CommunityAwareSRLayer + TopologyAwareDiscriminator
+      "community_only" - CommunityAwareSRLayer + StandardDiscriminator
+      "topology_only"  - GSRLayer             + TopologyAwareDiscriminator
+      "baseline"       - GSRLayer             + StandardDiscriminator (≈ ArgsNet)
+    """
     return SimpleNamespace(
+        #variant="full",
+        variant="community_only",
+        #variant="topology_only",
+        #variant="baseline",
         lr=0.0001,
-        epochs=20,
+        epochs=200,
         lmbda=16,        # self-reconstruction loss weight
         lr_dim=160,
         hr_dim=320,       # 268 + 26*2 = 320
@@ -362,17 +373,27 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
 
     ks = [0.9, 0.7, 0.6, 0.5]
     model = ChrisNet(ks, args).to(DEVICE)
-    netD = TopologyAwareDiscriminator(args).to(DEVICE)
+    use_topo_disc = getattr(args, 'variant', 'full') in ('full', 'topology_only')
+    use_community = getattr(args, 'variant', 'full') in ('full', 'community_only')
+    netD = (TopologyAwareDiscriminator(args) if use_topo_disc else StandardDiscriminator(args)).to(DEVICE)
 
     optimizerG = torch.optim.Adam(model.parameters(), lr=args.lr)
     optimizerD = torch.optim.Adam(netD.parameters(), lr=args.lr)
 
-    print(f"  Precomputing train masks ({len(X_train)} subjects)...")
-    train_masks = [precompute_masks(X_train[i], K=7) for i in tqdm(range(len(X_train)), leave=False)]
-    print(f"  Precomputing val masks ({len(X_val)} subjects)...")
-    val_masks   = [precompute_masks(X_val[i],   K=7) for i in tqdm(range(len(X_val)), leave=False)]
-    print(f"  Precomputing GT topology ({len(Y_train)} train subjects)...")
-    train_gt_topos = precompute_gt_topology(Y_train, args.padding)
+    if use_community:
+        print(f"  Precomputing train masks ({len(X_train)} subjects)...")
+        train_masks = [precompute_masks(X_train[i], K=7) for i in tqdm(range(len(X_train)), leave=False)]
+        print(f"  Precomputing val masks ({len(X_val)} subjects)...")
+        val_masks   = [precompute_masks(X_val[i],   K=7) for i in tqdm(range(len(X_val)), leave=False)]
+    else:
+        train_masks = [None] * len(X_train)
+        val_masks   = [None] * len(X_val)
+
+    if use_topo_disc:
+        print(f"  Precomputing GT topology ({len(Y_train)} train subjects)...")
+        train_gt_topos = precompute_gt_topology(Y_train, args.padding)
+    else:
+        train_gt_topos = [None] * len(Y_train)
 
     for epoch in range(args.epochs):
         t0 = time.time()
@@ -397,12 +418,13 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
 
                 eig_val_hr, U_hr = torch.linalg.eigh(padded_hr)
 
-                masks_d = [m.to(DEVICE) for m in train_masks[idx]]
+                masks_d = [m.to(DEVICE) for m in train_masks[idx]] if use_community else None
                 model_outputs, net_outs, start_gcn_outs, layer_outs = model(
                     lr_t, args.lr_dim, args.hr_dim, masks_d)
 
+                gsr_weights = model.layer.gsr.weights if use_community else model.layer.weights
                 mse_loss = (args.lmbda * mse_loss_fn(net_outs, start_gcn_outs)
-                            + mse_loss_fn(model.layer.gsr.weights, U_hr)
+                            + mse_loss_fn(gsr_weights, U_hr)
                             + mse_loss_fn(model_outputs, padded_hr))
 
                 error = mse_loss_fn(model_outputs, padded_hr)
@@ -412,19 +434,30 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
                 fake_data = gaussian_noise_layer(padded_hr, args)
                 gt_topo = train_gt_topos[idx]
 
-                d_real = netD(real_data)                        # model output — compute topo fresh
-                d_fake = netD(fake_data, topo=gt_topo)         # GT — use cached topo
+                if use_topo_disc:
+                    d_real = netD(real_data)
+                    d_fake = netD(fake_data, topo=gt_topo)
+                    ones_t  = torch.ones(1, 1, device=DEVICE)
+                    zeros_t = torch.zeros(1, 1, device=DEVICE)
+                else:
+                    d_real = netD(real_data)
+                    d_fake = netD(fake_data)
+                    ones_t  = torch.ones(args.hr_dim, 1, device=DEVICE)
+                    zeros_t = torch.zeros(args.hr_dim, 1, device=DEVICE)
 
-                dc_loss_real = bce_loss_fn(d_real, torch.ones(1, 1, device=DEVICE))
-                dc_loss_fake = bce_loss_fn(d_fake, torch.zeros(1, 1, device=DEVICE))
+                dc_loss_real = bce_loss_fn(d_real, ones_t)
+                dc_loss_fake = bce_loss_fn(d_fake, zeros_t)
                 dc_loss = dc_loss_real + dc_loss_fake
 
                 dc_loss.backward()
                 optimizerD.step()
 
                 # Generator step
-                d_fake = netD(gaussian_noise_layer(padded_hr, args), topo=gt_topo)
-                gen_loss = bce_loss_fn(d_fake, torch.ones(1, 1, device=DEVICE))
+                if use_topo_disc:
+                    d_fake = netD(gaussian_noise_layer(padded_hr, args), topo=gt_topo)
+                else:
+                    d_fake = netD(gaussian_noise_layer(padded_hr, args))
+                gen_loss = bce_loss_fn(d_fake, ones_t)
                 generator_loss = gen_loss + mse_loss
                 generator_loss.backward()
                 optimizerG.step()
@@ -444,7 +477,8 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
                     hr_np_t = Y_train[t_idx]
                     lr_t_t = torch.from_numpy(lr_np_t).float().to(DEVICE)
                     padded_hr_t = torch.from_numpy(pad_HR_adj(hr_np_t, args.padding)).float().to(DEVICE)
-                    preds_t, _, _, _ = model(lr_t_t, args.lr_dim, args.hr_dim, [m.to(DEVICE) for m in train_masks[t_idx]])
+                    masks_t = [m.to(DEVICE) for m in train_masks[t_idx]] if use_community else None
+                    preds_t, _, _, _ = model(lr_t_t, args.lr_dim, args.hr_dim, masks_t)
                     train_mats_arr.append((preds_t.unsqueeze(0), padded_hr_t.unsqueeze(0)))
 
             train_metrics = get_metrics(train_mats_arr, final_metrics=False)
@@ -459,7 +493,8 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
                     hr_np_v = Y_val[v_idx]
                     lr_t_v = torch.from_numpy(lr_np_v).float().to(DEVICE)
                     padded_hr_v = torch.from_numpy(pad_HR_adj(hr_np_v, args.padding)).float().to(DEVICE)
-                    preds_v, _, _, _ = model(lr_t_v, args.lr_dim, args.hr_dim, [m.to(DEVICE) for m in val_masks[v_idx]])
+                    masks_v = [m.to(DEVICE) for m in val_masks[v_idx]] if use_community else None
+                    preds_v, _, _, _ = model(lr_t_v, args.lr_dim, args.hr_dim, masks_v)
                     val_mats_arr_epoch.append((preds_v.unsqueeze(0), padded_hr_v.unsqueeze(0)))
 
             val_metrics = get_metrics(val_mats_arr_epoch, final_metrics=False)
@@ -491,7 +526,8 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
             padded_hr_np = pad_HR_adj(hr_np, args.padding)
             padded_hr = torch.from_numpy(padded_hr_np).float().to(DEVICE)
 
-            preds, _, _, _ = model(lr_t, args.lr_dim, args.hr_dim, [m.to(DEVICE) for m in val_masks[idx]])
+            masks_f = [m.to(DEVICE) for m in val_masks[idx]] if use_community else None
+            preds, _, _, _ = model(lr_t, args.lr_dim, args.hr_dim, masks_f)
 
             # Store as (pred, gt) with batch dim=1 for get_metrics compatibility
             val_mats_arr.append((preds.unsqueeze(0), padded_hr.unsqueeze(0)))

@@ -17,14 +17,18 @@ class ChrisNet(nn.Module):
         self.lr_dim = args.lr_dim
         self.hr_dim = args.hr_dim
         self.hidden_dim = args.hidden_dim
-        self.layer = CommunityAwareSRLayer(self.hr_dim, k=7, rank=16)
+        variant = getattr(args, 'variant', 'full')
+        if variant in ('full', 'community_only'):
+            self.layer = CommunityAwareSRLayer(self.hr_dim, k=7, rank=16)
+        else:
+            self.layer = GSRLayer(self.hr_dim)
         self.net = GraphUnet(ks, self.lr_dim, self.hr_dim)
         self.gc1 = GraphConvolution(
             self.hr_dim, self.hidden_dim, 0, act=F.relu)
         self.gc2 = GraphConvolution(
             self.hidden_dim, self.hr_dim, 0, act=F.relu)
 
-    def forward(self, lr, lr_dim, hr_dim, masks):
+    def forward(self, lr, lr_dim, hr_dim, masks=None):
         with torch.autograd.set_detect_anomaly(True):
 
             I = torch.eye(self.lr_dim, device=lr.device, dtype=torch.float32)
@@ -32,7 +36,10 @@ class ChrisNet(nn.Module):
 
             self.net_outs, self.start_gcn_outs = self.net(A, I)
 
-            self.outputs, self.Z = self.layer(A, self.net_outs, masks)
+            if isinstance(self.layer, CommunityAwareSRLayer):
+                self.outputs, self.Z = self.layer(A, self.net_outs, masks)
+            else:
+                self.outputs, self.Z = self.layer(A, self.net_outs)
 
             self.hidden1 = self.gc1(self.Z, self.outputs)
             self.hidden2 = self.gc2(self.hidden1, self.outputs)
@@ -102,6 +109,27 @@ def compute_topo_features(G):
         q = nx.community.modularity(G_simple, communities)
 
     return swi, ge, q
+
+
+class StandardDiscriminator(nn.Module):
+    """ArgsNet-style discriminator: operates row-by-row on the hr_dim×hr_dim matrix."""
+    def __init__(self, args):
+        super(StandardDiscriminator, self).__init__()
+        self.dense_1 = Dense(args.hr_dim, args.hr_dim, args)
+        self.relu_1 = nn.ReLU(inplace=False)
+        self.dense_2 = Dense(args.hr_dim, args.hr_dim, args)
+        self.relu_2 = nn.ReLU(inplace=False)
+        self.dense_3 = Dense(args.hr_dim, 1, args)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, inputs):
+        np.random.seed(1)
+        torch.manual_seed(1)
+        dc_den1 = self.relu_1(self.dense_1(inputs))
+        dc_den2 = self.relu_2(self.dense_2(dc_den1))
+        output = self.dense_3(dc_den2)
+        output = self.sigmoid(output)
+        return torch.abs(output)
 
 
 class TopologyAwareDiscriminator(nn.Module):
