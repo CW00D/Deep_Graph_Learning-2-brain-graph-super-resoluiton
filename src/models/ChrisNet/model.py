@@ -6,7 +6,6 @@ from .preprocessing import normalize_adj_torch
 import torch.nn.functional as F
 import networkx as nx
 import numpy as np
-import community as louvain
 from scipy.sparse.csgraph import shortest_path as sp_shortest_path
 
 
@@ -93,14 +92,14 @@ def compute_topo_features(G):
         L_rand = np.log(N) / np.log(k_avg)
         swi = (C / C_rand) / (L / L_rand) if (C_rand > 0 and L_rand > 0 and L > 0) else 1.0
 
-    # Modularity Q via Louvain
+    # Modularity Q via Label Propagation (faster than Louvain)
     G_simple = nx.Graph(G)
     G_simple.remove_edges_from(nx.selfloop_edges(G_simple))
     if G_simple.number_of_edges() == 0:
         q = 0.0
     else:
-        partition = louvain.best_partition(G_simple, random_state=42)
-        q = louvain.modularity(partition, G_simple)
+        communities = nx.community.label_propagation_communities(G_simple)
+        q = nx.community.modularity(G_simple, communities)
 
     return swi, ge, q
 
