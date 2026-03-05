@@ -4,6 +4,10 @@ from .layers import *
 from .ops import *
 from .preprocessing import normalize_adj_torch
 import torch.nn.functional as F
+import networkx as nx
+import numpy as np
+import community as louvain
+from scipy.sparse.csgraph import shortest_path as sp_shortest_path
 
 
 class ChrisNet(nn.Module):
@@ -14,7 +18,7 @@ class ChrisNet(nn.Module):
         self.lr_dim = args.lr_dim
         self.hr_dim = args.hr_dim
         self.hidden_dim = args.hidden_dim
-        self.layer = CommunityAwareSRLayer(self.hr_dim, K=7, rank=16)
+        self.layer = CommunityAwareSRLayer(self.hr_dim, k=7, rank=16)
         self.net = GraphUnet(ks, self.lr_dim, self.hr_dim)
         self.gc1 = GraphConvolution(
             self.hr_dim, self.hidden_dim, 0, act=F.relu)
@@ -56,10 +60,55 @@ class Dense(nn.Module):
         return out
 
 
+def to_networkx(A):
+    """Convert a torch adjacency tensor to a weighted NetworkX graph, stripping padding."""
+    A_core = A[26:294, 26:294]   # 320 → 268, remove zero-padded border
+    return nx.from_numpy_array(A_core.detach().cpu().numpy())
+
+
+def compute_topo_features(G):
+    """Returns (swi, ge, q) using scipy for shortest paths (fast C implementation)."""
+    A = nx.to_numpy_array(G)
+    N = len(A)
+
+    # All-pairs shortest paths via scipy (unweighted, ~50ms vs ~3s for networkx)
+    dist = sp_shortest_path(A, directed=False, unweighted=True)
+
+    # Global efficiency: mean of 1/d[i,j] for i≠j, infinities → 0
+    with np.errstate(divide='ignore'):
+        inv_dist = 1.0 / dist
+    inv_dist[~np.isfinite(inv_dist)] = 0.0
+    np.fill_diagonal(inv_dist, 0.0)
+    ge = inv_dist.sum() / (N * (N - 1))
+
+    # SWI: (C / C_rand) / (L / L_rand)
+    finite = dist[np.isfinite(dist) & (dist > 0)]
+    L = np.mean(finite) if len(finite) > 0 else 1.0
+    C = nx.average_clustering(G)
+    k_avg = np.mean([d for _, d in G.degree()])
+    if k_avg < 1:
+        swi = 1.0
+    else:
+        C_rand = k_avg / N
+        L_rand = np.log(N) / np.log(k_avg)
+        swi = (C / C_rand) / (L / L_rand) if (C_rand > 0 and L_rand > 0 and L > 0) else 1.0
+
+    # Modularity Q via Louvain
+    G_simple = nx.Graph(G)
+    G_simple.remove_edges_from(nx.selfloop_edges(G_simple))
+    if G_simple.number_of_edges() == 0:
+        q = 0.0
+    else:
+        partition = louvain.best_partition(G_simple, random_state=42)
+        q = louvain.modularity(partition, G_simple)
+
+    return swi, ge, q
+
+
 class TopologyAwareDiscriminator(nn.Module):
     def __init__(self, args):
         super(TopologyAwareDiscriminator, self).__init__()
-        self.dense_1 = Dense(args.hr_dim, args.hr_dim, args)
+        self.dense_1 = Dense(args.hr_dim * args.hr_dim + 3, args.hr_dim, args)
         self.relu_1 = nn.ReLU(inplace=False)
         self.dense_2 = Dense(args.hr_dim, args.hr_dim, args)
         self.relu_2 = nn.ReLU(inplace=False)
@@ -69,7 +118,13 @@ class TopologyAwareDiscriminator(nn.Module):
     def forward(self, inputs):
         np.random.seed(1)
         torch.manual_seed(1)
-        dc_den1 = self.relu_1(self.dense_1(inputs))
+        with torch.no_grad():
+            G = to_networkx(inputs)
+            swi, ge, q = compute_topo_features(G)
+            topology_measures = torch.tensor([swi, ge, q], dtype=torch.float32)
+        
+        x = torch.cat([inputs.flatten(), topology_measures]) #(hr_dim² + 3,)
+        dc_den1 = self.relu_1(self.dense_1(x))
         dc_den2 = self.relu_2(self.dense_2(dc_den1))
         output = dc_den2
         output = self.dense_3(dc_den2)

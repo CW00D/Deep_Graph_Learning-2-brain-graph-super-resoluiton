@@ -1,3 +1,4 @@
+import community as louvain
 from models.ChrisNet.preprocessing import pad_HR_adj
 from models.ChrisNet.model import ChrisNet, TopologyAwareDiscriminator, gaussian_noise_layer
 from sklearn.model_selection import KFold
@@ -171,6 +172,54 @@ def precompute_gt_centralities(hr_data):
     return gt_cache
 
 
+def precompute_masks(A_lr, K, threshold_percentile=80, seed=42):
+    """
+    Given a single LR adjacency matrix (160×160),
+    returns K binary masks of shape (268×268)
+    """
+    # Step 1: threshold and cluster LR graph
+    A_thresh = A_lr.copy()
+    threshold = np.percentile(A_thresh[A_thresh > 0], 
+                            threshold_percentile)
+    A_thresh[A_thresh < threshold] = 0
+    
+    G = nx.from_numpy_array(A_thresh)
+    partition = louvain.best_partition(G, random_state=seed)
+    # partition = {node_0: community_id, node_ 1: community_id, ...}
+    # keys are LR node indices 0-159
+    # values are community ids 0 to K-1 where k=6 as per k_discovery experiment
+
+    # Step 2: map LR community assignments to HR node indices
+    # This is the key approximation:
+    # HR node i is assigned to the same community as the
+    # LR node it is "closest to" in the spectral SR mapping
+    # Simplest approximation: HR node i → LR node round(i * 160/268)
+    hr_to_community = {}
+    for hr_node in range(268):
+        lr_node = round(hr_node * 159 / 267)   # map HR index → LR index
+        hr_to_community[hr_node] = partition[lr_node]
+
+    # Step 3: build binary masks
+    masks = []
+    for k in range(K):
+        # membership vector: 1 if HR node belongs to community k
+        v_k = torch.zeros(268)
+        for hr_node, comm in hr_to_community.items():
+            if comm == k:
+                v_k[hr_node] = 1.0
+        
+        # outer product → binary mask
+        mask_k = torch.outer(v_k, v_k)   # shape (268×268)
+        masks.append(mask_k)
+
+    padded_masks = []
+    padding = 26
+    for mask_k in masks:
+        padded = torch.nn.functional.pad(mask_k, (padding, padding, padding, padding))  # (268→320)
+        padded_masks.append(padded)
+    return padded_masks
+
+
 def _compute_metricts_one_graph(pred_mat, gt_mat, mae_bc, mae_ec, mae_pc, pred_1d_list, gt_1d_list, gt_cent=None, final_metrics=False):
     if final_metrics:
         pred_graph = nx.from_numpy_array(pred_mat, edge_attr="weight")
@@ -253,7 +302,7 @@ def run_3_fold_cross_validation(lr, hr, random_state):
             Y_train, Y_val = hr[train_idx], hr[val_idx]
 
             # AGSR-Net operates on numpy arrays (per-sample), not batched tensors
-            output_mats_arr = train_fold_agsr(
+            output_mats_arr = train_fold_chrisNet(
                 X_train, Y_train, X_val, Y_val, agsr_args, fold, seed=random_state)
 
             output_mats_arr_all_folds.append(output_mats_arr)
@@ -287,7 +336,7 @@ def run_3_fold_cross_validation(lr, hr, random_state):
             print(f"CV {key}: {mean_val:.5f} ± {std_val:.5f}")
 
 
-def train_fold_agsr(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
+def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
     """
     Train AGSR-Net for one fold following the original training procedure.
     X_train, Y_train: numpy arrays of shape (N, 160, 160) and (N, 268, 268)
@@ -301,6 +350,9 @@ def train_fold_agsr(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
 
     optimizerG = torch.optim.Adam(model.parameters(), lr=args.lr)
     optimizerD = torch.optim.Adam(netD.parameters(), lr=args.lr)
+
+    train_masks = [precompute_masks(X_train[i], K=7) for i in range(len(X_train))]
+    val_masks   = [precompute_masks(X_val[i],   K=7) for i in range(len(X_val))]
 
     for epoch in range(args.epochs):
         with torch.autograd.set_detect_anomaly(True):
@@ -325,10 +377,10 @@ def train_fold_agsr(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
                 eig_val_hr, U_hr = torch.linalg.eigh(padded_hr)
 
                 model_outputs, net_outs, start_gcn_outs, layer_outs = model(
-                    lr_t, args.lr_dim, args.hr_dim)
+                    lr_t, args.lr_dim, args.hr_dim, train_masks[idx])
 
                 mse_loss = (args.lmbda * mse_loss_fn(net_outs, start_gcn_outs)
-                            + mse_loss_fn(model.layer.weights, U_hr)
+                            + mse_loss_fn(model.layer.gsr.weights, U_hr)
                             + mse_loss_fn(model_outputs, padded_hr))
 
                 error = mse_loss_fn(model_outputs, padded_hr)
@@ -369,7 +421,7 @@ def train_fold_agsr(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
                     hr_np_t = Y_train[t_idx]
                     lr_t_t = torch.from_numpy(lr_np_t).type(torch.FloatTensor)
                     padded_hr_t = torch.from_numpy(pad_HR_adj(hr_np_t, args.padding)).type(torch.FloatTensor)
-                    preds_t, _, _, _ = model(lr_t_t, args.lr_dim, args.hr_dim)
+                    preds_t, _, _, _ = model(lr_t_t, args.lr_dim, args.hr_dim, train_masks[t_idx])
                     train_mats_arr.append((preds_t.unsqueeze(0), padded_hr_t.unsqueeze(0)))
 
             train_metrics = get_metrics(train_mats_arr, final_metrics=False)
@@ -384,7 +436,7 @@ def train_fold_agsr(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
                     hr_np_v = Y_val[v_idx]
                     lr_t_v = torch.from_numpy(lr_np_v).type(torch.FloatTensor)
                     padded_hr_v = torch.from_numpy(pad_HR_adj(hr_np_v, args.padding)).type(torch.FloatTensor)
-                    preds_v, _, _, _ = model(lr_t_v, args.lr_dim, args.hr_dim)
+                    preds_v, _, _, _ = model(lr_t_v, args.lr_dim, args.hr_dim, val_masks[v_idx])
                     val_mats_arr_epoch.append((preds_v.unsqueeze(0), padded_hr_v.unsqueeze(0)))
 
             val_metrics = get_metrics(val_mats_arr_epoch, final_metrics=False)
@@ -416,7 +468,7 @@ def train_fold_agsr(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
             padded_hr_np = pad_HR_adj(hr_np, args.padding)
             padded_hr = torch.from_numpy(padded_hr_np).type(torch.FloatTensor)
 
-            preds, _, _, _ = model(lr_t, args.lr_dim, args.hr_dim)
+            preds, _, _, _ = model(lr_t, args.lr_dim, args.hr_dim, val_masks[idx])
 
             # Store as (pred, gt) with batch dim=1 for get_metrics compatibility
             val_mats_arr.append((preds.unsqueeze(0), padded_hr.unsqueeze(0)))
