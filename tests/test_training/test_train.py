@@ -7,6 +7,7 @@ from src.models.dummy_model import DummyModel
 from src.training.train import train_fold, run_3_fold_cross_validation, DEVICE
 from src.utils.core_utils import get_device
 from src.utils.metrics import get_metrics
+from src.utils.model_args import BaseModelArgs
 
 DEVICE, PIN_MEMORY = get_device()
 
@@ -20,28 +21,33 @@ def make_dummy_data(n_samples=6, lr_dim=160, hr_dim=268):
     hr = torch.rand((n_samples, hr_dim, hr_dim))
     return lr, hr
 
+
+def make_dummy_model_args(lr=1e-3, batch_size=2, weight_decay=0, epochs=1):
+    """Create a minimal BaseModelArgs for testing."""
+    return BaseModelArgs(
+        lr=lr,
+        batch_size=batch_size,
+        weight_decay=weight_decay,
+        epochs=epochs
+    )
+
 # ------------------------
 # train_fold tests
 # ------------------------
 
 def test_train_fold_runs_and_returns_correct_type():
     lr, hr = make_dummy_data(n_samples=4, lr_dim=16, hr_dim=16)
-    dataset = BrainDataset(lr, hr)
+    train_dataset = BrainDataset(lr, hr)
+    val_dataset = BrainDataset(lr, hr)
     model = DummyModel(target_size=16).to(DEVICE)
-    hyperparams = {
-        "EPOCHS": 1,
-        "BATCH_SIZE": 2,
-        "L_RATE": 1e-3,
-        "WEIGHT_DECAY": 0
-    }
+    model_args = make_dummy_model_args()
 
     val_mats = train_fold(
         model,
-        train_dataset=dataset,
-        val_dataset=dataset,
-        hyperparams=hyperparams,
+        train_dataset=train_dataset,
+        val_dataset=val_dataset,
+        model_args=model_args,
         fold_id=0,
-        seed=42,
         log_to_mlflow=False
     )
 
@@ -59,20 +65,22 @@ def test_train_fold_runs_and_returns_correct_type():
 def test_run_3_fold_cross_validation_runs(monkeypatch):
     """Smoke test: ensure the 3-fold CV loop executes without error."""
     lr, hr = make_dummy_data(n_samples=6, lr_dim=16, hr_dim=16)
-    
+    model_args = make_dummy_model_args()
+
     # Monkeypatch train_fold to avoid real training
     from src.training import train as train_module
     def fake_train_fold(
             model,
             train_dataset,
             val_dataset,
-            hyperparams,
+            model_args,
             fold_id,
-            seed=42
+            loss_fn=None,
+            log_to_mlflow=True
         ):
         val_loader = DataLoader(
             val_dataset,
-            batch_size=hyperparams["BATCH_SIZE"],
+            batch_size=model_args.batch_size,
             pin_memory=PIN_MEMORY
         )
         return [(x, y) for x, y in val_loader]  # just return input/output
@@ -81,9 +89,11 @@ def test_run_3_fold_cross_validation_runs(monkeypatch):
 
     # Run CV with DummyModel
     run_3_fold_cross_validation(
-        DummyModel,
-        lr,
-        hr,
+        trainer_fn=fake_train_fold,
+        model_cls=DummyModel,
+        model_args=model_args,
+        lr_data=lr.numpy(),
+        hr_data=hr.numpy(),
         random_state=42,
         get_final_metrics=False,
         log_to_mlflow=False
@@ -101,29 +111,24 @@ def test_train_fold_with_final_metrics_centralities():
     Check that train_fold can run with precomputed centralities (no crash)
     """
     lr, hr = make_dummy_data(n_samples=4, lr_dim=16, hr_dim=16)
-    dataset = BrainDataset(lr, hr)
+    train_dataset = BrainDataset(lr, hr)
+    val_dataset = BrainDataset(lr, hr)
     model = DummyModel(target_size=16).to(DEVICE)
-    hyperparams = {
-        "EPOCHS": 1,
-        "BATCH_SIZE": 2,
-        "L_RATE": 1e-3,
-        "WEIGHT_DECAY": 0
-    }
+    model_args = make_dummy_model_args()
+
+    val_mats = train_fold(
+        model,
+        train_dataset=train_dataset,
+        val_dataset=val_dataset,
+        model_args=model_args,
+        fold_id=0,
+        log_to_mlflow=False
+    )
 
     # Precompute dummy centralities
     dummy_centralities = [
         {"bc": [0]*16, "ec": [0]*16, "pc": [0]*16} for _ in range(len(hr))
     ]
-
-    val_mats = train_fold(
-        model,
-        train_dataset=dataset,
-        val_dataset=dataset,
-        hyperparams=hyperparams,
-        fold_id=0,
-        seed=42,
-        log_to_mlflow=False
-    )
 
     # Compute metrics with centralities
     metrics_res = get_metrics(

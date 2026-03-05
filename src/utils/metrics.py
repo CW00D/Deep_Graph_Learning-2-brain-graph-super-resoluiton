@@ -1,8 +1,5 @@
 # GNN evaluation metric functions
 
-# Standard Python library imports
-from typing import Optional, List, Tuple, Dict
-
 # Third party imports
 import networkx as nx
 import numpy as np
@@ -16,10 +13,10 @@ from src.matrix_vectorizer import MatrixVectorizer
 
 
 def get_metrics(
-    output_graphs_arr: List[Tuple[torch.Tensor, torch.Tensor]],
-    gt_centralities_cache: Optional[List[Dict[str, list]]]=None,
+    output_graphs_arr: list[tuple[torch.Tensor, torch.Tensor]],
+    gt_centralities_cache: list[dict[str, list]] | None = None,
     final_metrics: bool=False
-) -> Dict[str, float]:
+) -> dict[str, float]:
     """
     Compute evaluation metrics for predicted vs ground truth graphs.
     Metrics include:
@@ -101,7 +98,7 @@ def get_metrics(
 
 def precompute_gt_centralities(
     hr_data: np.ndarray
-) -> List[Dict[str, list]]:
+) -> list[dict[str, list]]:
     """
     Precompute centrality measures for all ground-truth graphs
 
@@ -134,8 +131,8 @@ def precompute_gt_centralities(
 def _compute_centrality_errors(
     pred_mat: np.ndarray,
     gt_mat: np.ndarray,
-    gt_cent: Optional[Dict[str, List[float]]] = None,
-) -> Tuple[float, float, float]:
+    gt_cent: dict[str, list[float]] | None = None,
+) -> tuple[float, float, float]:
     """
     Compute centrality-based mean absolute errors (MAEs) between a
     predicted graph and its corresponding ground-truth graph.
@@ -212,7 +209,7 @@ def _compute_centrality_errors(
 def _compute_adjacency_metrics(
     pred_1d: np.ndarray,
     gt_1d: np.ndarray
-) -> Dict[str, float]:
+) -> dict[str, float]:
     # Normalize - Jensen-Shannon assumes probabbility distributions
     eps = 1e-12 # Avoid div by 0
     pred_1d_norm = pred_1d / (pred_1d.sum() + eps)

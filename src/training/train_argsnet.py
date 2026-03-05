@@ -1,585 +1,423 @@
 # File to train the argsnet model architecture as a baseline for evaluation
 
 # Standard Python library imports
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 # Third party imports
-import mlflow
-import networkx as nx
 import numpy as np
-import pandas as pd
-import random
-from scipy.stats import pearsonr
-from scipy.spatial.distance import jensenshannon
-from sklearn.metrics import mean_absolute_error
-from sklearn.model_selection import KFold
 import torch
-from torch import nn
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader
 
 # Local imports
-from src.matrix_vectorizer import MatrixVectorizer
+from src.datasets import load_data, BrainDataset
 from src.models.argsnet.preprocessing import pad_HR_adj
-from src.models.argsnet.model import AGSRNet, Discriminator, gaussian_noise_layer
+from src.models.argsnet.model import (
+    AGSRNet,
+    Discriminator,
+    gaussian_noise_layer
+)
+from src.training.logging import log_metrics_fold
+from src.training.predict import predict
+from src.training.train import run_3_fold_cross_validation
+from src.utils.core_utils import get_device, set_seed
+from src.utils.metrics import get_metrics
+from src.utils.model_args import BaseModelArgs
+from src.utils.submission_utils import generate_submission
 
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print("Using device:", DEVICE)
-if torch.cuda.is_available():
-    print(torch.cuda.get_device_name(0))
+DEVICE, PIN_MEMORY = get_device()
+
+@dataclass
+class AGSRArgs(BaseModelArgs):
+    lr: float = 1e-4
+    epochs: int = 1
+    lmbda: float = 16  # self-reconstruction loss weight
+    lr_dim: int = 160
+    hr_dim: int = 320  # padded 268 + 26*2
+    padding: int = 26
+    K: int = 2 # super-resolution factor
+    ks: list[float] = [0.9, 0.7, 0.6, 0.5]
+    hidden_dim: int = 320
+    mean_dense: float = 0.0
+    std_dense: float = 0.01
+    mean_gaussian: float = 0.0
+    std_gaussian: float = 0.0
+    batch_size: int = 1
+    weight_decay: float = 0.0
 
 
-def set_seed(seed: int):
-    # Python
-    random.seed(seed)
+def prepare_tensors(
+        lr_np: np.ndarray,
+        hr_np: np.ndarray,
+        args: AGSRArgs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Convert numpy LR and HR arrays to PyTorch tensors on the correct device
+        and pad the HR tensor
 
-    # NumPy
-    np.random.seed(seed)
-
-    # PyTorch (CPU)
-    torch.manual_seed(seed)
-
-    # PyTorch (GPU)
-    torch.cuda.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-
-    # Ensure deterministic behavior in CuDNN
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
-
-    # Make PyTorch fully deterministic (PyTorch >= 1.8)
-    torch.use_deterministic_algorithms(True)
-
-
-def check_for_negatives(df):
-    """This function checks if any column contains negative values"""
-    df = pd.read_csv("./data/hr_train.csv")
-    has_negatives_arr = []
-    for col in df.columns:
-        has_negatives = (df[col] < 0).any()
-        has_negatives_arr.append(has_negatives)
-
-    if has_negatives.sum() == 0:
-        print("Dataset has no negatives")
+    Params:
+        lr_np: Low-resolution input array of shape (LR_dim, LR_dim)
+        hr_np: High-resolution target array of shape (center_dim, center_dim)
+        args: AGSRArgs containing padding and device info
+    Returns:
+        Tuple[torch.Tensor, torch.Tensor]:
+            lr_t: LR tensor, shape (LR_dim, LR_dim), float32, on DEVICE
+            padded_hr: Padded HR tensor, shape (HR_dim, HR_dim), float32,
+                on DEVICE
+    """
+    lr_t = torch.tensor(lr_np, dtype=torch.float32, device=DEVICE)
+    padded_hr = torch.tensor(
+        pad_HR_adj(hr_np, args.padding),
+        dtype=torch.float32,
+        device=DEVICE
+    )
+    return lr_t, padded_hr
 
 
-def check_for_nan(df):
-    """This function checks if any column contains NaN values"""
+def compute_metrics(
+        model: torch.nn.Module,
+        dataset: BrainDataset,
+        args: AGSRArgs
+    ) -> dict[str, float]:
+    """
+    Compute evaluation metrics for a dataset using the generator model
 
-    df = pd.read_csv("./data/hr_train.csv")
-    has_nan_arr = []
-    for col in df.columns:
-        has_nan = (df[col] < 0).any()
-        has_nan_arr.append(df[col].isna().sum())
-
-    if has_nan.sum() == 0:
-        print("Dataset has no NaN")
-
-
-class BrainDataset(Dataset):
-    def __init__(self, data, labels):
-        self.data = data
-        self.labels = labels
-
-    def __len__(self):
-        return len(self.data)
-
-    def __getitem__(self, index):
-        return self.data[index], self.labels[index]
-
-
-def get_metrics(output_graphs_arr, gt_centralities_cache=None, final_metrics=False):
-    # Initialize lists to store MAEs for each centrality measure
-    mae_bc = []
-    mae_ec = []
-    mae_pc = []
-
-    pred_1d_list = []
-    gt_1d_list = []
-
-    sample_idx = 0  # tracks position into gt_centralities_cache
-
-    # Iterate over each test sample
-    for (pred_mat, gt_mat) in output_graphs_arr:
-
-        pred_mat = pred_mat.detach().cpu().numpy()
-        gt_mat = gt_mat.detach().cpu().numpy()
-
-        for b in range(pred_mat.shape[0]):
-            gt_cent = gt_centralities_cache[sample_idx] if gt_centralities_cache is not None else None
-            _compute_metricts_one_graph(pred_mat[b], gt_mat[b], mae_bc, mae_ec,
-                                        mae_pc, pred_1d_list, gt_1d_list, gt_cent, final_metrics)
-            sample_idx += 1
-
-    if final_metrics:
-        # Compute average MAEs
-        avg_mae_bc = sum(mae_bc) / len(mae_bc)
-        avg_mae_ec = sum(mae_ec) / len(mae_ec)
-        avg_mae_pc = sum(mae_pc) / len(mae_pc)
-
-        # Concatenate flattened matrices
-        pred_1d = np.concatenate(pred_1d_list)
-        gt_1d = np.concatenate(gt_1d_list)
-
-        # Compute metrics
-        mae = mean_absolute_error(pred_1d, gt_1d)
-        pcc = pearsonr(pred_1d, gt_1d)[0]
-        js_dis = jensenshannon(pred_1d, gt_1d)
-
-        metrics = {
-            "mae": mae,
-            "pcc": pcc,
-            "js_distance": js_dis,
-            "mae_bc": avg_mae_bc,
-            "mae_ec": avg_mae_ec,
-            "mae_pc": avg_mae_pc,
-        }
-
-        print("MAE: ", mae)
-        print("PCC: ", pcc)
-        print("Jensen-Shannon Distance: ", js_dis)
-        print("Average MAE betweenness centrality:", avg_mae_bc)
-        print("Average MAE eigenvector centrality:", avg_mae_ec)
-        print("Average MAE PageRank centrality:", avg_mae_pc)
-    else:
-        # Compute metrics
-        pred_1d = np.concatenate(pred_1d_list)
-        gt_1d = np.concatenate(gt_1d_list)
-
-        mae = mean_absolute_error(pred_1d, gt_1d)
-        pcc = pearsonr(pred_1d, gt_1d)[0]
-        js_dis = jensenshannon(pred_1d, gt_1d)
-
-        metrics = {
-            "mae": mae,
-            "pcc": pcc,
-            "js_distance": js_dis,
-        }
-
-    return metrics
+    Params:
+        model: Trained AGSRNet generator
+        dataset: BrainDataset containing LR-HR pairs
+        args: AGSRArgs with padding, lr_dim, hr_dim
+    Returns:
+        dict[str, float]: Computed metrics (e.g., MSE, PSNR) for the dataset
+    """
+    loader = DataLoader(
+        dataset,
+        batch_size=1,
+        shuffle=False,
+        pin_memory=PIN_MEMORY
+    )
+    model.eval()
+    mats_arr = []
+    with torch.no_grad():
+        for lr_np, hr_np in loader:
+            lr_t, padded_hr = prepare_tensors(
+                lr_np.squeeze(0).numpy(),
+                hr_np.squeeze(0).numpy(),
+                args
+            )
+            preds, _, _, _ = model(lr_t, args.lr_dim, args.hr_dim)
+            mats_arr.append((preds.unsqueeze(0), padded_hr.unsqueeze(0)))
+    return get_metrics(mats_arr, final_metrics=False)
 
 
-def precompute_gt_centralities(hr_data):
-    print("Computing cache...")
-    gt_cache = []
-    for mat in hr_data:
-        g = nx.from_numpy_array(mat, edge_attr="weight")
-        gt_cache.append({
-            "bc": list(nx.betweenness_centrality(g, weight="weight").values()),
-            "ec": list(nx.eigenvector_centrality(g, weight="weight").values()),
-            "pc": list(nx.pagerank(g, weight="weight").values()),
-        })
-    return gt_cache
+def prepare_agsr_inputs(
+    dataset: BrainDataset,
+    args: AGSRArgs
+) -> BrainDataset:
+    """
+    Prepare a BrainDataset for AGSRNet inference
+
+    Params:
+        dataset: Dataset containing LR-HR adjacency matrix pairs
+        args: Model configuration containing lr_dim, hr_dim, and padding
+
+    Returns:
+        BrainDataset: Dataset with tensors prepared for AGSRNet inference
+    """
+    prepared_data = []
+
+    for lr_np, hr_np in dataset:
+        lr_t, padded_hr = prepare_tensors(lr_np, hr_np, args)
+
+        prepared_data.append((lr_t.squeeze(0), padded_hr.squeeze(0)))
+
+    inputs, targets = zip(*prepared_data)    
+
+    return BrainDataset(torch.stack(inputs), torch.stack(targets))
 
 
-def _compute_metricts_one_graph(pred_mat, gt_mat, mae_bc, mae_ec, mae_pc, pred_1d_list, gt_1d_list, gt_cent=None, final_metrics=False):
-    if final_metrics:
-        pred_graph = nx.from_numpy_array(pred_mat, edge_attr="weight")
-        pred_bc = nx.betweenness_centrality(pred_graph, weight="weight")
-        pred_ec = nx.eigenvector_centrality(pred_graph, weight="weight")
-        pred_pc = nx.pagerank(pred_graph, weight="weight")
+def _train_agsr_step(
+    model: torch.nn.Module,
+    netD: torch.nn.Module,
+    lr_t: torch.Tensor,
+    padded_hr: torch.Tensor,
+    optimizerG: torch.optim.Optimizer,
+    optimizerD: torch.optim.Optimizer,
+    args: AGSRArgs
+) -> float:
+    """
+    Perform one training step for a single LR-HR sample, including
+    generator and discriminator updates
 
-        if gt_cent is not None:
-            gt_bc_values = gt_cent["bc"]
-            gt_ec_values = gt_cent["ec"]
-            gt_pc_values = gt_cent["pc"]
-        else:
-            gt_graph = nx.from_numpy_array(gt_mat, edge_attr="weight")
-            gt_bc_values = list(nx.betweenness_centrality(gt_graph, weight="weight").values())
-            gt_ec_values = list(nx.eigenvector_centrality(gt_graph, weight="weight").values())
-            gt_pc_values = list(nx.pagerank(gt_graph, weight="weight").values())
+    Params:
+        model: AGSRNet generator model
+        netD: Discriminator model
+        lr_t: Low-resolution input tensor, shape (LR_dim, LR_dim)
+        padded_hr: Padded high-resolution target tensor, shape (HR_dim, HR_dim)
+        optimizerG: Optimizer for the generator
+        optimizerD: Optimizer for the discriminator
+        args: AGSRArgs dataclass containing hyperparameters
+    Returns:
+        float: Total generator + reconstruction loss for this step
+    """
+    mse_loss_fn = torch.nn.MSELoss()
+    bce_loss_fn = torch.nn.BCELoss()
 
-        pred_bc_values = list(pred_bc.values())
-        pred_ec_values = list(pred_ec.values())
-        pred_pc_values = list(pred_pc.values())
+    # Forward pass
+    model_outputs, net_outs, start_gcn_outs, _ = model(lr_t, args.lr_dim, args.hr_dim)
 
-        mae_bc.append(mean_absolute_error(pred_bc_values, gt_bc_values))
-        mae_ec.append(mean_absolute_error(pred_ec_values, gt_ec_values))
-        mae_pc.append(mean_absolute_error(pred_pc_values, gt_pc_values))
-
-    pred_1d_list.append(MatrixVectorizer.vectorize(pred_mat))
-    gt_1d_list.append(MatrixVectorizer.vectorize(gt_mat))
-
-
-def make_agsr_args():
-    """Create args namespace for AGSR-Net with requested hyperparameters."""
-    return SimpleNamespace(
-        lr=0.0001,
-        epochs=1,
-        lmbda=16,        # self-reconstruction loss weight
-        lr_dim=160,
-        hr_dim=320,       # 268 + 26*2 = 320
-        padding=26,
-        K=2,              # super-resolution factor
-        hidden_dim=320,
-        mean_dense=0.,
-        std_dense=0.01,
-        mean_gaussian=0.,
-        std_gaussian=0.0
+    mse_loss = (
+        args.lmbda * mse_loss_fn(net_outs, start_gcn_outs)
+        + mse_loss_fn(model_outputs, padded_hr)
+        + mse_loss_fn(model.layer.weights, torch.linalg.eigh(padded_hr)[1])
     )
 
+    # Discriminator
+    optimizerD.zero_grad()
+    d_real = netD(model_outputs.detach())
+    d_fake = netD(gaussian_noise_layer(padded_hr, args))
+    dc_loss = bce_loss_fn(d_real, torch.ones_like(d_real)) + bce_loss_fn(d_fake, torch.zeros_like(d_fake))
+    dc_loss.backward()
+    optimizerD.step()
 
-def run_3_fold_cross_validation(lr, hr, random_state):
-    kf = KFold(n_splits=3, shuffle=True, random_state=random_state)
+    # Generator
+    optimizerG.zero_grad()
+    d_fake_gen = netD(gaussian_noise_layer(padded_hr, args))
+    gen_loss = bce_loss_fn(d_fake_gen, torch.ones_like(d_fake_gen))
+    (gen_loss + mse_loss).backward()
+    optimizerG.step()
 
-    agsr_args = make_agsr_args()
-
-    hyperparams = {
-        "EPOCHS": agsr_args.epochs,
-        "L_RATE": agsr_args.lr,
-        "LMBDA": agsr_args.lmbda,
-        "LR_DIM": agsr_args.lr_dim,
-        "HR_DIM": agsr_args.hr_dim,
-        "PADDING": agsr_args.padding,
-        "K": agsr_args.K,
-    }
-    mlflow.set_experiment("DGBL-coursework")
-
-    model_name = "AGSRNet"
-    title = f"{model_name}_Lr-{hyperparams['L_RATE']}_lmbda-{hyperparams['LMBDA']}_K-{hyperparams['K']}"
-
-    with mlflow.start_run(run_name=title) as run:
-        for k, v in hyperparams.items():
-            mlflow.log_param(k, v)
-        mlflow.log_param("seed", random_state)
-
-        fold_metrics_list = []
-        output_mats_arr_all_folds = []
-        val_indices_all_folds = []
-
-        for fold, (train_idx, val_idx) in enumerate(kf.split(lr)):
-
-            print(f"\n===== Fold {fold} =====")
-            X_train, X_val = lr[train_idx], lr[val_idx]
-            Y_train, Y_val = hr[train_idx], hr[val_idx]
-
-            # AGSR-Net operates on numpy arrays (per-sample), not batched tensors
-            output_mats_arr = train_fold_agsr(
-                X_train, Y_train, X_val, Y_val, agsr_args, fold, seed=random_state)
-
-            output_mats_arr_all_folds.append(output_mats_arr)
-            val_indices_all_folds.append(val_idx)
-
-        GET_FINAL_METRICS = False
-        if GET_FINAL_METRICS:
-            print("Precomputing GT centralities for all HR samples...")
-            all_gt_centralities = precompute_gt_centralities(hr)
-
-        for fold, (output_mats_arr, val_idx) in enumerate(zip(output_mats_arr_all_folds, val_indices_all_folds)):
-            if GET_FINAL_METRICS:
-                fold_gt_cache = [all_gt_centralities[i] for i in val_idx]
-            else:
-                fold_gt_cache = None
-
-            print(f"Calculating metrics of fold-{fold}")
-            fold_metrics = get_metrics(output_mats_arr, gt_centralities_cache=fold_gt_cache,
-                                       final_metrics=GET_FINAL_METRICS)
-            fold_metrics_list.append(fold_metrics)
-            for metric_name, value in fold_metrics.items():
-                mlflow.log_metric(f"fold{fold}_{metric_name}", value)
-
-        all_keys = fold_metrics_list[0].keys()
-        for key in all_keys:
-            values = np.array([m[key] for m in fold_metrics_list])
-            mean_val = np.mean(values)
-            std_val = np.std(values)
-            mlflow.log_metric(f"mean_{key}", mean_val)
-            mlflow.log_metric(f"std_{key}", std_val)
-            print(f"CV {key}: {mean_val:.5f} ± {std_val:.5f}")
+    return (gen_loss + mse_loss).item()
 
 
-def train_fold_agsr(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
+# TODO: Consider implementing early stopping or scheduling using val_dataset
+def train_agsr(
+    model: torch.nn.Module,
+    train_dataset: BrainDataset,
+    model_args: AGSRArgs,
+    val_dataset: BrainDataset | None = None,
+    fold_id: int | None = None,
+    log_to_mlflow: bool = False
+) -> torch.nn.Module:
     """
-    Train AGSR-Net for one fold following the original training procedure.
-    X_train, Y_train: numpy arrays of shape (N, 160, 160) and (N, 268, 268)
+    Train AGSR-Net generator with optional validation and MLflow logging
+
+    Params:
+        model: AGSRNet instance to train
+        train_dataset: Training BrainDataset
+        model_args: AGSRArgs hyperparameters
+        val_dataset: Optional validation BrainDataset
+        fold_id: Optional fold ID for logging
+        log_to_mlflow: If True, log per-epoch metrics to MLflow
+    Returns:
+        torch.nn.Module: Trained model
     """
-    mse_loss_fn = nn.MSELoss()
-    bce_loss_fn = nn.BCELoss()
+    model.to(DEVICE)
 
-    ks = [0.9, 0.7, 0.6, 0.5]
-    model = AGSRNet(ks, args)
-    netD = Discriminator(args)
+    optimizerG = torch.optim.Adam(
+        model.parameters(),
+        lr=model_args.lr,
+        weight_decay=model_args.weight_decay
+    )
+    netD = Discriminator(model_args).to(DEVICE)
+    optimizerD = torch.optim.Adam(
+        netD.parameters(),
+        lr=model_args.lr,
+        weight_decay=model_args.weight_decay
+    )
 
-    optimizerG = torch.optim.Adam(model.parameters(), lr=args.lr)
-    optimizerD = torch.optim.Adam(netD.parameters(), lr=args.lr)
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=model_args.batch_size,
+        shuffle=True,
+        pin_memory=PIN_MEMORY
+    )
 
-    for epoch in range(args.epochs):
-        with torch.autograd.set_detect_anomaly(True):
-            epoch_loss = []
-            epoch_error = []
+    for epoch in range(model_args.epochs):
+        model.train()
+        epoch_loss = []
 
-            # Shuffle training data each epoch
-            indices = np.arange(len(X_train))
-            np.random.shuffle(indices)
+        for lr_np, hr_np in train_loader:
+            lr_t, padded_hr = prepare_tensors(
+                lr_np.squeeze(0).numpy(),
+                hr_np.squeeze(0).numpy(),
+                model_args
+            )
 
-            for idx in indices:
-                lr_np = X_train[idx]
-                hr_np = Y_train[idx]
+            epoch_loss.append(
+                _train_agsr_step(
+                    model,
+                    netD,
+                    lr_t,
+                    padded_hr,
+                    optimizerG,
+                    optimizerD,
+                    model_args
+                )
+            )
 
-                optimizerD.zero_grad()
-                optimizerG.zero_grad()
+        # Compute metrics per epoch
+        train_metrics = compute_metrics(model, train_dataset, model_args)
+        val_metrics = {}
+        if val_dataset is not None:
+            val_metrics = compute_metrics(model, val_dataset, model_args)
 
-                padded_hr_np = pad_HR_adj(hr_np, args.padding)
-                lr_t = torch.from_numpy(lr_np).type(torch.FloatTensor)
-                padded_hr = torch.from_numpy(padded_hr_np).type(torch.FloatTensor)
+        if log_to_mlflow:    
+            log_metrics_fold(
+                epoch,
+                fold_id if fold_id is not None else -1,
+                train_metrics,
+                val_metrics
+            )
 
-                eig_val_hr, U_hr = torch.linalg.eigh(padded_hr)
+        # Consider removing printing if too verbose
+        print(
+            f"Epoch {epoch+1}/{model_args.epochs}, "
+            f"Loss={np.mean(epoch_loss):.5f}"
+        )
+        print(f"Train metrics: {train_metrics}")
+        if val_dataset:
+            print(f"Val metrics: {val_metrics}")
 
-                model_outputs, net_outs, start_gcn_outs, layer_outs = model(
-                    lr_t, args.lr_dim, args.hr_dim)
+    return model
 
-                mse_loss = (args.lmbda * mse_loss_fn(net_outs, start_gcn_outs)
-                            + mse_loss_fn(model.layer.weights, U_hr)
-                            + mse_loss_fn(model_outputs, padded_hr))
 
-                error = mse_loss_fn(model_outputs, padded_hr)
+def train_fold_agsr(
+    model: torch.nn.Module,
+    train_dataset: BrainDataset,
+    val_dataset: BrainDataset,
+    model_args: AGSRArgs,
+    fold_id: int,
+    log_to_mlflow: bool = True
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """
+    Train AGSR-Net on a cross-validation fold and return validation predictions
 
-                # Discriminator step
-                real_data = model_outputs.detach()
-                fake_data = gaussian_noise_layer(padded_hr, args)
+    Params:
+        model: AGSRNet instance to train
+        train_dataset: Training BrainDataset
+        val_dataset: Validation BrainDataset
+        model_args: AGSRArgs hyperparameters
+        fold_id: Fold identifier for logging
+        log_to_mlflow: If True, log metrics to MLflow
+    Returns:
+        list[tuple[torch.Tensor, torch.Tensor]]:
+            Validation predictions paired with ground truth
+    """
+    model = train_agsr(
+        model,
+        train_dataset,
+        model_args,
+        val_dataset=val_dataset,
+        fold_id=fold_id,
+        log_to_mlflow=log_to_mlflow
+    )
+    val_dataset_prepared = prepare_agsr_inputs(val_dataset, model_args)
+    val_preds = predict(model, val_dataset_prepared)
 
-                d_real = netD(real_data)
-                d_fake = netD(fake_data)
+    return val_preds 
 
-                dc_loss_real = bce_loss_fn(d_real, torch.ones(args.hr_dim, 1))
-                dc_loss_fake = bce_loss_fn(d_fake, torch.zeros(args.hr_dim, 1))
-                dc_loss = dc_loss_real + dc_loss_fake
 
-                dc_loss.backward()
-                optimizerD.step()
+def predict_from_arrays(
+    model: torch.nn.Module,
+    lr_arrays: np.ndarray,
+    model_args: AGSRArgs
+) -> np.ndarray:
+    """
+    Predict high-resolution outputs from low-resolution arrays
 
-                # Generator step
-                d_fake = netD(gaussian_noise_layer(padded_hr, args))
-                gen_loss = bce_loss_fn(d_fake, torch.ones(args.hr_dim, 1))
-                generator_loss = gen_loss + mse_loss
-                generator_loss.backward()
-                optimizerG.step()
-
-                epoch_loss.append(generator_loss.item())
-                epoch_error.append(error.item())
-
-            avg_loss = np.mean(epoch_loss)
-            avg_error = np.mean(epoch_error)
-
-            # --- Per-epoch train metrics ---
-            model.eval()
-            train_mats_arr = []
-            with torch.no_grad():
-                for t_idx in range(len(X_train)):
-                    lr_np_t = X_train[t_idx]
-                    hr_np_t = Y_train[t_idx]
-                    lr_t_t = torch.from_numpy(lr_np_t).type(torch.FloatTensor)
-                    padded_hr_t = torch.from_numpy(pad_HR_adj(hr_np_t, args.padding)).type(torch.FloatTensor)
-                    preds_t, _, _, _ = model(lr_t_t, args.lr_dim, args.hr_dim)
-                    train_mats_arr.append((preds_t.unsqueeze(0), padded_hr_t.unsqueeze(0)))
-
-            train_metrics = get_metrics(train_mats_arr, final_metrics=False)
-            for metric_name, value in train_metrics.items():
-                mlflow.log_metric(f"fold_{fold_id}_train_{metric_name}", value, step=epoch + 1)
-
-            # --- Per-epoch val metrics ---
-            val_mats_arr_epoch = []
-            with torch.no_grad():
-                for v_idx in range(len(X_val)):
-                    lr_np_v = X_val[v_idx]
-                    hr_np_v = Y_val[v_idx]
-                    lr_t_v = torch.from_numpy(lr_np_v).type(torch.FloatTensor)
-                    padded_hr_v = torch.from_numpy(pad_HR_adj(hr_np_v, args.padding)).type(torch.FloatTensor)
-                    preds_v, _, _, _ = model(lr_t_v, args.lr_dim, args.hr_dim)
-                    val_mats_arr_epoch.append((preds_v.unsqueeze(0), padded_hr_v.unsqueeze(0)))
-
-            val_metrics = get_metrics(val_mats_arr_epoch, final_metrics=False)
-            for metric_name, value in val_metrics.items():
-                mlflow.log_metric(f"fold_{fold_id}_val_{metric_name}", value, step=epoch + 1)
-
-            model.train()
-
-            avg_train = avg_error
-            avg_val = val_metrics['mae']
-
-            print(f"Epoch {epoch + 1}: train_L1={avg_train:.5f} val_L1={avg_val:.5f}")
-            print(
-                f"  Train - MAE={train_metrics['mae']:.5f} PCC={train_metrics['pcc']:.5f} JS={train_metrics['js_distance']:.5f}")
-            print(
-                f"  Val   - MAE={val_metrics['mae']:.5f} PCC={val_metrics['pcc']:.5f} JS={val_metrics['js_distance']:.5f}")
-            mlflow.log_metric(f"fold_{fold_id}_train_loss", avg_train, step=epoch + 1)
-            mlflow.log_metric(f"fold_{fold_id}_val_loss", avg_val, step=epoch + 1)
-
-    # Validation: collect predictions
+    Params:
+        model: Trained AGSRNet generator
+        lr_arrays: NumPy array of LR inputs, shape (N, LR_dim, LR_dim)
+        model_args: AGSRArgs containing hr_dim and padding info
+    Returns:
+        np.ndarray: Predicted HR arrays of shape (N, center_dim, center_dim)
+    """
     model.eval()
-    val_mats_arr = []
-    with torch.no_grad():
-        for idx in range(len(X_val)):
-            lr_np = X_val[idx]
-            hr_np = Y_val[idx]
+    n_samples = len(lr_arrays)
+    padding = model_args.padding
+    hr_dim = model_args.hr_dim
+    center_dim = hr_dim - 2 * padding  # e.g., 268
 
-            lr_t = torch.from_numpy(lr_np).type(torch.FloatTensor)
-            padded_hr_np = pad_HR_adj(hr_np, args.padding)
-            padded_hr = torch.from_numpy(padded_hr_np).type(torch.FloatTensor)
-
-            preds, _, _, _ = model(lr_t, args.lr_dim, args.hr_dim)
-
-            # Store as (pred, gt) with batch dim=1 for get_metrics compatibility
-            val_mats_arr.append((preds.unsqueeze(0), padded_hr.unsqueeze(0)))
-
-    return val_mats_arr
-
-
-def load_data():
-    df_hr_train = pd.read_csv("./data/hr_train.csv")
-    df_lr_train = pd.read_csv("./data/lr_train.csv")
-    print(df_hr_train.shape)
-    print(df_lr_train.shape)
-
-    hr_train_vec = df_hr_train.to_numpy()
-    n_samples = hr_train_vec.shape[0]
-    hr_train = np.zeros((n_samples, 268, 268), dtype=np.float32)
-    for i in range(n_samples):
-        hr_train[i] = MatrixVectorizer.anti_vectorize(hr_train_vec[i], 268, False)
-
-    lr_train_vec = df_lr_train.to_numpy()
-    n_samples = lr_train_vec.shape[0]
-    lr_train = np.zeros((n_samples, 160, 160), dtype=np.float32)
-    for i in range(n_samples):
-        lr_train[i] = MatrixVectorizer.anti_vectorize(lr_train_vec[i], 160, False)
-
-    print(hr_train.shape)
-    print(lr_train.shape)
-
-    return lr_train, hr_train
-
-
-def load_test_data():
-    df_lr_test = pd.read_csv("./data/lr_test.csv")
-    print("LR test shape:", df_lr_test.shape)
-
-    lr_test_vec = df_lr_test.to_numpy()
-    n_samples = lr_test_vec.shape[0]
-    lr_test = np.zeros((n_samples, 160, 160), dtype=np.float32)
-    for i in range(n_samples):
-        lr_test[i] = MatrixVectorizer.anti_vectorize(lr_test_vec[i], 160, False)
-
-    print("LR test matrices shape:", lr_test.shape)
-    return lr_test
-
-
-def train_full_and_predict(lr_train, hr_train, lr_test, seed=42):
-    """Train AGSR-Net on full training data, then predict HR for test samples."""
-    set_seed(seed)
-    agsr_args = make_agsr_args()
-
-    mse_loss_fn = nn.MSELoss()
-    bce_loss_fn = nn.BCELoss()
-
-    ks = [0.9, 0.7, 0.6, 0.5]
-    model = AGSRNet(ks, agsr_args)
-    netD = Discriminator(agsr_args)
-
-    optimizerG = torch.optim.Adam(model.parameters(), lr=agsr_args.lr)
-    optimizerD = torch.optim.Adam(netD.parameters(), lr=agsr_args.lr)
-
-    for epoch in range(agsr_args.epochs):
-        with torch.autograd.set_detect_anomaly(True):
-            indices = np.arange(len(lr_train))
-            np.random.shuffle(indices)
-
-            epoch_loss = []
-            for idx in indices:
-                lr_np = lr_train[idx]
-                hr_np = hr_train[idx]
-
-                optimizerD.zero_grad()
-                optimizerG.zero_grad()
-
-                padded_hr_np = pad_HR_adj(hr_np, agsr_args.padding)
-                lr_t = torch.from_numpy(lr_np).type(torch.FloatTensor)
-                padded_hr = torch.from_numpy(padded_hr_np).type(torch.FloatTensor)
-
-                eig_val_hr, U_hr = torch.linalg.eigh(padded_hr)
-
-                model_outputs, net_outs, start_gcn_outs, layer_outs = model(
-                    lr_t, agsr_args.lr_dim, agsr_args.hr_dim)
-
-                mse_loss = (agsr_args.lmbda * mse_loss_fn(net_outs, start_gcn_outs)
-                            + mse_loss_fn(model.layer.weights, U_hr)
-                            + mse_loss_fn(model_outputs, padded_hr))
-
-                real_data = model_outputs.detach()
-                fake_data = gaussian_noise_layer(padded_hr, agsr_args)
-
-                d_real = netD(real_data)
-                d_fake = netD(fake_data)
-
-                dc_loss_real = bce_loss_fn(d_real, torch.ones(agsr_args.hr_dim, 1))
-                dc_loss_fake = bce_loss_fn(d_fake, torch.zeros(agsr_args.hr_dim, 1))
-                dc_loss = dc_loss_real + dc_loss_fake
-
-                dc_loss.backward()
-                optimizerD.step()
-
-                d_fake = netD(gaussian_noise_layer(padded_hr, agsr_args))
-                gen_loss = bce_loss_fn(d_fake, torch.ones(agsr_args.hr_dim, 1))
-                generator_loss = gen_loss + mse_loss
-                generator_loss.backward()
-                optimizerG.step()
-
-                epoch_loss.append(generator_loss.item())
-
-            print(f"[Full train] Epoch {epoch + 1}/{agsr_args.epochs}  loss={np.mean(epoch_loss):.5f}")
-
-    # Predict on test set
-    model.eval()
-    padding = agsr_args.padding
-    n_test = len(lr_test)
-    hr_predictions = np.zeros((n_test, 268, 268), dtype=np.float32)
+    hr_predictions = np.zeros(
+        (n_samples, center_dim, center_dim),
+        dtype=np.float32
+    )
 
     with torch.no_grad():
-        for i in range(n_test):
-            lr_t = torch.from_numpy(lr_test[i]).type(torch.FloatTensor)
-            preds, _, _, _ = model(lr_t, agsr_args.lr_dim, agsr_args.hr_dim)
+        for i, lr_np in enumerate(lr_arrays):
+            lr_t = torch.tensor(lr_np, dtype=torch.float32, device=DEVICE)
+            preds, _, _, _ = model(lr_t, model_args.lr_dim, model_args.hr_dim)
             pred_np = preds.detach().cpu().numpy()
-            # Extract center 268x268 from padded 320x320
-            hr_predictions[i] = pred_np[padding:padding + 268, padding:padding + 268]
+            hr_predictions[i] = pred_np[
+                padding:padding + center_dim,
+                padding:padding + center_dim
+            ]
 
     return hr_predictions
 
 
-def generate_submission(hr_predictions, output_path="./submission.csv"):
+def train_full_and_predict(
+    lr_train: np.ndarray,
+    hr_train: np.ndarray,
+    lr_test: np.ndarray,
+    model_args: AGSRArgs
+) -> np.ndarray:
     """
-    hr_predictions: numpy array of shape (n_samples, 268, 268)
-    Vectorizes each matrix, flattens all, and writes submission CSV.
+    Train AGSR-Net on full training data, then predict HR for test LR arrays
+
+    Params:
+        lr_train: NumPy array of LR training samples,
+            shape (N_train, LR_dim, LR_dim)
+        hr_train: NumPy array of HR training samples,
+            shape (N_train, center_dim, center_dim)
+        lr_test: NumPy array of LR test samples,
+            shape (N_test, LR_dim, LR_dim)
+        model_args: AGSRArgs instance with training hyperparameters
+    Returns:
+        np.ndarray: Predicted HR arrays, shape (N_test, center_dim, center_dim)
     """
-    n_samples = hr_predictions.shape[0]
-    n_roi = 268
-    vec_len = n_roi * (n_roi - 1) // 2  # 35778
+    full_train_dataset = BrainDataset(lr_train, hr_train)
 
-    # Vectorize each predicted matrix
-    pred_vecs = np.zeros((n_samples, vec_len), dtype=np.float64)
-    for i in range(n_samples):
-        pred_vecs[i] = MatrixVectorizer.vectorize(hr_predictions[i])
+    model = AGSRNet(model_args.ks, model_args)
 
-    # Flatten to 1D
-    melted = pred_vecs.flatten()
-    print(f"Submission array length: {len(melted)} (expected {n_samples * vec_len})")
+    # Train model on full dataset (no validation, no fold_id)
+    model = train_agsr(
+        model,
+        train_dataset=full_train_dataset,
+        model_args=model_args,
+        val_dataset=None,
+        fold_id=None,
+        log_to_mlflow=False
+    )
 
-    # Create submission DataFrame
-    submission = pd.DataFrame({
-        "ID": np.arange(1, len(melted) + 1),
-        "Predicted": melted,
-    })
-    submission.to_csv(output_path, index=False)
-    print(f"Submission saved to {output_path}")
+    hr_predictions = predict_from_arrays(model, lr_test, model_args)
+
+    return hr_predictions
 
 
 if __name__ == "__main__":
     SEED = 42
     set_seed(SEED)
+
     lr_train, hr_train = load_data()
-    run_3_fold_cross_validation(lr_train, hr_train, random_state=SEED)
+
+    run_3_fold_cross_validation(
+        train_fold_agsr,
+        AGSRNet,
+        AGSRArgs,
+        lr_train,
+        hr_train,
+        random_state=SEED
+    )
 
     # --- Generate test submission ---
     print("\n===== Generating Test Submission =====")
-    lr_test = load_test_data()
-    set_seed(SEED)
-    hr_predictions = train_full_and_predict(lr_train, hr_train, lr_test, seed=SEED)
+    lr_test = load_data(hr_path=None, lr_path="data/lr_test.csv")
+
+    hr_predictions = train_full_and_predict(
+        lr_train,
+        hr_train,
+        lr_test,
+        AGSRArgs
+    )
     generate_submission(hr_predictions, output_path="./submission.csv")
