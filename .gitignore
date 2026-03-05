@@ -1,6 +1,6 @@
 # Envs
 env/
-.venv/
+*venv/
 
 # Data folder
 data/*
