@@ -15,10 +15,12 @@ if __name__ == "__main__":
 
     lr_train, hr_train = load_data()
 
+    model_args = AGSRArgs()
+
     run_3_fold_cross_validation(
         train_fold_agsr,
         AGSRNet,
-        AGSRArgs,
+        model_args,
         lr_train,
         hr_train,
         random_state=SEED
@@ -32,6 +34,6 @@ if __name__ == "__main__":
         lr_train,
         hr_train,
         lr_test,
-        AGSRArgs
+        model_args
     )
     generate_submission(hr_predictions, output_path="./submission.csv")
