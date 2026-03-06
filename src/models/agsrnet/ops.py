@@ -1,6 +1,5 @@
 import torch
 import torch.nn as nn
-import numpy as np
 
 
 class GraphUnpool(nn.Module):
@@ -61,10 +60,10 @@ class GraphUnet(nn.Module):
         self.start_gcn = GCN(in_dim, dim)
         self.bottom_gcn = GCN(dim, dim)
         self.end_gcn = GCN(2 * dim, out_dim)
-        self.down_gcns = []
-        self.up_gcns = []
-        self.pools = []
-        self.unpools = []
+        self.down_gcns = nn.ModuleList
+        self.up_gcns = nn.ModuleList
+        self.pools = nn.ModuleList
+        self.unpools = nn.ModuleList
         self.l_n = len(ks)
         for i in range(self.l_n):
             self.down_gcns.append(GCN(dim, dim))
