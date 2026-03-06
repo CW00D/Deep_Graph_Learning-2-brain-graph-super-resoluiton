@@ -63,11 +63,7 @@ def _train_agsr_step(
     padded_hr = padded_hr.to(DEVICE)
 
     # Forward pass
-    model_outputs, net_outs, start_gcn_outs, _ = model(
-        lr_t,
-        args.lr_dim,
-        args.hr_dim
-    )
+    model_outputs, net_outs, start_gcn_outs, _ = model(lr_t)
 
     device = padded_hr.device
     _, eig_vecs = torch.linalg.eigh(padded_hr.cpu())
@@ -266,7 +262,7 @@ def compute_metrics(
                 hr_np.squeeze(0).numpy(),
                 args
             )
-            preds, _, _, _ = model(lr_t, args.lr_dim, args.hr_dim)
+            preds, _, _, _ = model(lr_t)
             mats_arr.append((preds.unsqueeze(0), padded_hr.unsqueeze(0)))
     return get_metrics(mats_arr, final_metrics=False)
 
@@ -300,7 +296,7 @@ def predict_from_arrays(
     with torch.no_grad():
         for i, lr_np in enumerate(lr_arrays):
             lr_t = torch.tensor(lr_np, dtype=torch.float32, device=DEVICE)
-            preds, _, _, _ = model(lr_t, model_args.lr_dim, model_args.hr_dim)
+            preds, _, _, _ = model(lr_t)
             pred_np = preds.detach().cpu().numpy()
             hr_predictions[i] = pred_np[
                 padding:padding + center_dim,
