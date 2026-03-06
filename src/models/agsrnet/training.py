@@ -69,10 +69,16 @@ def _train_agsr_step(
         args.hr_dim
     )
 
+    device = padded_hr.device
+    _, eig_vecs = torch.linalg.eigh(padded_hr.cpu())
+    eig_vecs = eig_vecs.to(device)
+
+    weights = model.layer.weights.to(device)
+
     mse_loss = (
         args.lmbda * mse_loss_fn(net_outs, start_gcn_outs)
         + mse_loss_fn(model_outputs, padded_hr)
-        + mse_loss_fn(model.layer.weights, torch.linalg.eigh(padded_hr)[1])
+        + mse_loss_fn(weights, eig_vecs)
     )
 
     # Discriminator

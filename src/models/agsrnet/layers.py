@@ -75,4 +75,5 @@ class GraphConvolution(nn.Module):
         support = torch.mm(input, self.weight)
         output = torch.mm(adj, support)
         output = self.act(output)
+
         return output
