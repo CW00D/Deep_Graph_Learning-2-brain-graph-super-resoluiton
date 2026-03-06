@@ -8,7 +8,11 @@ class GraphUnpool(nn.Module):
         super(GraphUnpool, self).__init__()
 
     def forward(self, A, X, idx):
-        new_X = torch.zeros([A.shape[0], X.shape[1]])
+        new_X = torch.zeros(
+            [A.shape[0], X.shape[1]],
+            device=X.device,
+            dtype=X.dtype
+        )
         new_X[idx] = X
         return A, new_X
 
