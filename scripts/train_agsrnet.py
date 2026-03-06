@@ -28,7 +28,8 @@ if __name__ == "__main__":
 
     # --- Generate test submission ---
     print("\n===== Generating Test Submission =====")
-    lr_test = load_data(hr_path=None, lr_path="data/lr_test.csv")
+    # _ should be None since hr_path is None
+    lr_test, _ = load_data(hr_path=None, lr_path="data/lr_test.csv")
 
     hr_predictions = train_full_and_predict(
         lr_train,
