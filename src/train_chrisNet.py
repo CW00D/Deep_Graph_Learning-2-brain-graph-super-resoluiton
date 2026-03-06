@@ -377,6 +377,9 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
     use_community = getattr(args, 'variant', 'full') in ('full', 'community_only')
     netD = (TopologyAwareDiscriminator(args) if use_topo_disc else StandardDiscriminator(args)).to(DEVICE)
 
+    #optimizerG = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    #optimizerD = torch.optim.Adam(netD.parameters(), lr=args.lr, weight_decay=1e-4)
+
     optimizerG = torch.optim.Adam(model.parameters(), lr=args.lr)
     optimizerD = torch.optim.Adam(netD.parameters(), lr=args.lr)
 
@@ -394,6 +397,11 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
         train_gt_topos = precompute_gt_topology(Y_train, args.padding)
     else:
         train_gt_topos = [None] * len(Y_train)
+
+    best_val_pcc = -1.0
+    best_model_state = None
+    patience_counter = 0
+    PATIENCE = 30
 
     for epoch in range(args.epochs):
         t0 = time.time()
@@ -513,6 +521,21 @@ def train_fold_chrisNet(X_train, Y_train, X_val, Y_val, args, fold_id, seed=42):
                 f"  Val   - MAE={val_metrics['mae']:.5f} PCC={val_metrics['pcc']:.5f} JS={val_metrics['js_distance']:.5f}")
             mlflow.log_metric(f"fold_{fold_id}_train_loss", avg_train, step=epoch + 1)
             mlflow.log_metric(f"fold_{fold_id}_val_loss", avg_val, step=epoch + 1)
+
+            # Early stopping on val PCC
+            if val_metrics['pcc'] > best_val_pcc:
+                best_val_pcc = val_metrics['pcc']
+                best_model_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+                patience_counter = 0
+            else:
+                patience_counter += 1
+                if patience_counter >= PATIENCE:
+                    print(f"  Early stopping at epoch {epoch + 1} (best val PCC={best_val_pcc:.5f})")
+                    break
+
+    # Restore best model weights
+    if best_model_state is not None:
+        model.load_state_dict({k: v.to(DEVICE) for k, v in best_model_state.items()})
 
     # Validation: collect predictions
     model.eval()
