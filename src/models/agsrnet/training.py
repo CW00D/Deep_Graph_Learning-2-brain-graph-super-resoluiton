@@ -58,6 +58,10 @@ def _train_agsr_step(
     mse_loss_fn = torch.nn.MSELoss()
     bce_loss_fn = torch.nn.BCELoss()
 
+    # Make sure all tensors are on the same device for the forward pass
+    lr_t = lr_t.to(DEVICE)
+    padded_hr = padded_hr.to(DEVICE)
+
     # Forward pass
     model_outputs, net_outs, start_gcn_outs, _ = model(
         lr_t,
