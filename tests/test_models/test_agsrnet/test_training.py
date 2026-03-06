@@ -13,7 +13,9 @@ from src.models.agsrnet.training import (
     train_fold_agsr
 )
 from src.models.agsrnet.model import Discriminator
+from src.utils.core_utils import get_device
 
+DEVICE, PIN_MEMORY = get_device()
 
 class DummyModel(torch.nn.Module):
     """Fake AGSRNet for testing that matches required attributes."""
@@ -27,9 +29,9 @@ class DummyModel(torch.nn.Module):
                 self.weights = torch.ones(hr_dim, hr_dim)
         self.layer = DummyLayer(hr_dim)
 
-    def forward(self, x, lr_dim, hr_dim):
+    def forward(self, x):
         # Return prediction, net_outs, start_gcn_outs, _ (dummy)
-        pred = torch.ones(hr_dim, hr_dim, device=x.device)
+        pred = torch.ones(self.hr_dim, self.hr_dim, device=x.device)
         return pred, pred, pred, None
 
 
@@ -79,10 +81,14 @@ def test_predict_from_arrays_values():
     args = AGSRArgs(lr_dim=4, hr_dim=8, padding=2)
 
     class OnesModel(torch.nn.Module):
-        def forward(self, x, lr_dim, hr_dim):
-            return torch.ones(hr_dim, hr_dim), None, None, None
+        def __init__(self, hr_dim):
+            super().__init__()
+            self.hr_dim = hr_dim
 
-    model = OnesModel()
+        def forward(self, x):
+            return torch.ones(self.hr_dim, self.hr_dim), None, None, None
+
+    model = OnesModel(args.hr_dim)
 
     lr_arrays = np.random.rand(2, args.lr_dim, args.lr_dim).astype(np.float32)
 
@@ -123,11 +129,14 @@ def test_train_full_and_predict(monkeypatch):
         fake_train
     )
     class Dummy(torch.nn.Module):
-        def forward(self, x, lr_dim, hr_dim):
-            return torch.ones(hr_dim, hr_dim), None, None, None
+        def __init__(self, hr_dim):
+            super().__init__()
+            self.hr_dim = hr_dim
+        def forward(self, x):
+            return torch.ones(self.hr_dim, self.hr_dim), None, None, None
     monkeypatch.setattr(
         "src.models.agsrnet.training.AGSRNet",
-        lambda ks, args: Dummy()
+        lambda args: Dummy(args.hr_dim)
     )
 
     preds = train_full_and_predict(lr_train, hr_train, lr_test, args)
@@ -138,8 +147,8 @@ def test_train_full_and_predict(monkeypatch):
 
 def test_train_agsr_step_returns_float():
     args = AGSRArgs(lr_dim=4, hr_dim=8, padding=2)
-    model = DummyModel(args.hr_dim)
-    netD = Discriminator(args)
+    model = DummyModel(args.hr_dim).to(DEVICE)
+    netD = Discriminator(args).to(DEVICE)
     lr_t = torch.rand(args.lr_dim, args.lr_dim)
     padded_hr = torch.rand(args.hr_dim, args.hr_dim)
     optimizerG = torch.optim.Adam(model.parameters(), lr=0.01)
