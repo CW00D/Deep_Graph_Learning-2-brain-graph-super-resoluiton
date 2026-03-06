@@ -30,7 +30,9 @@ class GSRLayer(nn.Module):
             lr = A
             lr_dim = lr.shape[0]
             f = X
-            eig_val_lr, U_lr = torch.linalg.eigh(lr, UPLO='U')
+            # Small workaround because eigh is not implemented on MPU
+            eig_val_lr, U_lr = torch.linalg.eigh(lr.cpu(), UPLO='U')
+            U_lr = U_lr.to(lr.device)
 
             # U_lr = torch.abs(U_lr)
             eye_mat = torch.eye(lr_dim).type(torch.FloatTensor)
