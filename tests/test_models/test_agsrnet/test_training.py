@@ -98,7 +98,8 @@ def fake_train(
     model_args,
     val_dataset=None,
     fold_id=None,
-    log_to_mlflow=False
+    log_to_mlflow=False,
+    loss_fn=None
 ):
     return model
 
@@ -214,8 +215,8 @@ def test_train_fold_agsr(monkeypatch):
     val_preds = train_fold_agsr(
         Dummy(),
         train_dataset,
-        val_dataset,
         args,
+        val_dataset=val_dataset,
         fold_id=0,
         log_to_mlflow=False
     )

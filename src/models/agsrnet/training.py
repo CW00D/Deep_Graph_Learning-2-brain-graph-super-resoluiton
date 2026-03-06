@@ -32,7 +32,8 @@ def _train_agsr_step(
     padded_hr: torch.Tensor,
     optimizerG: torch.optim.Optimizer,
     optimizerD: torch.optim.Optimizer,
-    args: AGSRArgs
+    args: AGSRArgs,
+    loss_fn: torch.nn.Module | None = None,
 ) -> float:
     """
     Perform one training step for a single LR-HR sample, including
@@ -46,9 +47,14 @@ def _train_agsr_step(
         optimizerG: Optimizer for the generator
         optimizerD: Optimizer for the discriminator
         args: AGSRArgs dataclass containing hyperparameters
+        loss_fn: The intended loss function to minimize
+            Expect None for AGSRNet since the objective is hardcoded
     Returns:
         float: Total generator + reconstruction loss for this step
     """
+    if loss_fn is not None:
+        raise ValueError("No loss_fn parameter is expected for AGSRNet")
+
     mse_loss_fn = torch.nn.MSELoss()
     bce_loss_fn = torch.nn.BCELoss()
 
@@ -93,7 +99,8 @@ def train_agsr(
     model_args: AGSRArgs,
     val_dataset: BrainDataset | None = None,
     fold_id: int | None = None,
-    log_to_mlflow: bool = False
+    log_to_mlflow: bool = False,
+    loss_fn: torch.nn.Module | None = None,
 ) -> torch.nn.Module:
     """
     Train AGSR-Net generator with optional validation and MLflow logging
@@ -105,6 +112,8 @@ def train_agsr(
         val_dataset: Optional validation BrainDataset
         fold_id: Optional fold ID for logging
         log_to_mlflow: If True, log per-epoch metrics to MLflow
+        loss_fn: The intended loss function to minimize
+            Expect None for AGSRNet since the objective is hardcoded
     Returns:
         torch.nn.Module: Trained model
     """
@@ -148,7 +157,8 @@ def train_agsr(
                     padded_hr,
                     optimizerG,
                     optimizerD,
-                    model_args
+                    model_args,
+                    loss_fn
                 )
             )
 
@@ -181,10 +191,11 @@ def train_agsr(
 def train_fold_agsr(
     model: torch.nn.Module,
     train_dataset: BrainDataset,
-    val_dataset: BrainDataset,
     model_args: AGSRArgs,
-    fold_id: int,
-    log_to_mlflow: bool = True
+    val_dataset: BrainDataset | None = None,
+    fold_id: int | None = None,
+    log_to_mlflow: bool = True,
+    loss_fn: torch.nn.Module | None = None
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """
     Train AGSR-Net on a cross-validation fold and return validation predictions
@@ -206,7 +217,8 @@ def train_fold_agsr(
         model_args,
         val_dataset=val_dataset,
         fold_id=fold_id,
-        log_to_mlflow=log_to_mlflow
+        log_to_mlflow=log_to_mlflow,
+        loss_fn=loss_fn,
     )
     val_dataset_prepared = prepare_agsr_inputs(val_dataset, model_args)
     val_preds = predict(model, val_dataset_prepared)
@@ -318,11 +330,12 @@ def train_full_and_predict(
     # Train model on full dataset (no validation, no fold_id)
     model = train_agsr(
         model,
-        train_dataset=full_train_dataset,
-        model_args=model_args,
+        full_train_dataset,
+        model_args,
         val_dataset=None,
         fold_id=None,
-        log_to_mlflow=False
+        log_to_mlflow=False,
+        loss_fn=None # This will default to the hardcoded functions for AGSRNet
     )
 
     hr_predictions = predict_from_arrays(model, lr_test, model_args)

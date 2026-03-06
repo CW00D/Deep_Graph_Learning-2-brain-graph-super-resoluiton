@@ -8,8 +8,10 @@ import torch.nn.functional as F
 
 class AGSRNet(nn.Module):
 
-    def __init__(self, ks, args):
+    def __init__(self, args):
         super(AGSRNet, self).__init__()
+
+        ks = args.ks
 
         self.lr_dim = args.lr_dim
         self.hr_dim = args.hr_dim

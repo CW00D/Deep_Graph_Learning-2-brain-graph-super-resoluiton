@@ -49,11 +49,12 @@ def test_train_fold_runs_and_returns_correct_type():
 
     val_mats = train_fold(
         model,
-        train_dataset=train_dataset,
-        val_dataset=val_dataset,
-        model_args=model_args,
+        train_dataset,
+        model_args,
+        val_dataset,
         fold_id=0,
-        log_to_mlflow=False
+        log_to_mlflow=False,
+        loss_fn=torch.nn.L1Loss()
     )
 
     # Validate return type
@@ -77,11 +78,11 @@ def test_run_3_fold_cross_validation_runs(monkeypatch):
     def fake_train_fold(
             model,
             train_dataset,
-            val_dataset,
             model_args,
+            val_dataset,
             fold_id,
-            loss_fn=None,
-            log_to_mlflow=True
+            log_to_mlflow=True,
+            loss_fn=None
         ):
         val_loader = DataLoader(
             val_dataset,
@@ -94,14 +95,15 @@ def test_run_3_fold_cross_validation_runs(monkeypatch):
 
     # Run CV with DummyModel
     run_3_fold_cross_validation(
-        trainer_fn=fake_train_fold,
-        model_cls=DummyModel,
-        model_args=model_args,
-        lr_data=lr.numpy(),
-        hr_data=hr.numpy(),
+        fake_train_fold,
+        DummyModel,
+        model_args,
+        lr.numpy(),
+        hr.numpy(),
         random_state=42,
         get_final_metrics=False,
-        log_to_mlflow=False
+        log_to_mlflow=False,
+        loss_fn=None
     )
 
     # If it reaches here, the test passes
@@ -123,11 +125,12 @@ def test_train_fold_with_final_metrics_centralities():
 
     val_mats = train_fold(
         model,
-        train_dataset=train_dataset,
-        val_dataset=val_dataset,
-        model_args=model_args,
+        train_dataset,
+        model_args,
+        val_dataset,
         fold_id=0,
-        log_to_mlflow=False
+        log_to_mlflow=False,
+        loss_fn=torch.nn.L1Loss()
     )
 
     # Precompute dummy centralities
@@ -174,10 +177,10 @@ def test_train_model_runs_with_and_without_validation():
         model,
         train_dataset,
         model_args,
-        loss_fn=torch.nn.MSELoss(),
         val_dataset=None,
         fold_id=0,
-        log_to_mlflow=False
+        log_to_mlflow=False,
+        loss_fn=torch.nn.MSELoss()
     )
     assert isinstance(trained_model, DummyModel)
 
@@ -187,9 +190,9 @@ def test_train_model_runs_with_and_without_validation():
         model2,
         train_dataset,
         model_args,
-        loss_fn=torch.nn.MSELoss(),
         val_dataset=val_dataset,
         fold_id=0,
-        log_to_mlflow=False
+        log_to_mlflow=False,
+        loss_fn=torch.nn.MSELoss()
     )
     assert isinstance(trained_model2, DummyModel)

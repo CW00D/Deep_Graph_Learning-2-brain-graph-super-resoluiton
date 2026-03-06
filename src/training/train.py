@@ -45,7 +45,8 @@ def run_3_fold_cross_validation(
     hr_data: np.ndarray,
     random_state: int = 42,
     get_final_metrics: bool = True,
-    log_to_mlflow: bool = True
+    log_to_mlflow: bool = True,
+    loss_fn: torch.nn.Module | None = None
 ) -> None:
     """
     Perform 3-fold cross-validation training and evaluation.
@@ -61,6 +62,7 @@ def run_3_fold_cross_validation(
         log_to_mlflow: Whether or not to trigger mlflow logging
         make_model_args_fn: A function to return a dataclass with model
             hyperparameters
+        loss_fn: The loss function to minimize
     Returns:
         None
     """
@@ -118,11 +120,11 @@ def run_3_fold_cross_validation(
         output_mats_arr = trainer_fn(
             model,
             train_dataset,
-            val_dataset,
             model_args,
+            val_dataset,
             fold,
-            random_state,
-            log_to_mlflow
+            log_to_mlflow,
+            loss_fn
         )
 
         output_mats_all_folds.append(output_mats_arr)
@@ -178,6 +180,9 @@ def _train_step(
     Returns:
         float: Total loss for this step
     """
+    if loss_fn is None:
+        raise ValueError("Please provide a loss function")
+
     x, y = x.to(DEVICE), y.to(DEVICE)  # ensure device consistency
     optimizer.zero_grad()
     outputs = get_prediction(model(x))
@@ -191,10 +196,10 @@ def train_model(
     model: torch.nn.Module,
     train_dataset: BrainDataset,
     model_args: BaseModelArgs,
-    loss_fn: torch.nn.Module,
     val_dataset: BrainDataset | None = None,
     fold_id: int | None = None,
-    log_to_mlflow: bool = False
+    log_to_mlflow: bool = False,
+    loss_fn: torch.nn.Module | None = None,
 ) -> torch.nn.Module:
     """
     Train a generic model with optional validation and MLflow logging
@@ -206,6 +211,7 @@ def train_model(
         val_dataset: Optional validation BrainDataset
         fold_id: Optional fold ID for logging
         log_to_mlflow: If True, log per-epoch metrics to MLflow
+        loss_fn: The loss function to minimize
     Returns:
         torch.nn.Module: Trained model
     """
@@ -275,12 +281,12 @@ def train_model(
 
 def train_fold(
     model: torch.nn.Module,
-    train_dataset: Dataset,
-    val_dataset: Dataset,
+    train_dataset: BrainDataset,
     model_args: BaseModelArgs,
+    val_dataset: BrainDataset,
     fold_id: int,
-    loss_fn: torch.nn.Module | None = torch.nn.L1Loss(),
-    log_to_mlflow : bool = True
+    log_to_mlflow : bool = True,
+    loss_fn: torch.nn.Module | None = None
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """
     Train a model for one cross-validation fold.
@@ -293,6 +299,7 @@ def train_fold(
         fold_id: Current fold index
         seed: Random seed for DataLoader generator
         log_to_mlflow: Whether or not to trigger mlflow logging
+        loss_fn: The loss function to minimize
     Returns:
         val_mats_arr: List of (prediction_batch, ground_truth_batch)
             from the final validation epoch
@@ -301,10 +308,10 @@ def train_fold(
         model,
         train_dataset,
         model_args,
-        loss_fn,
         val_dataset=val_dataset,
         fold_id=fold_id,
-        log_to_mlflow=log_to_mlflow
+        log_to_mlflow=log_to_mlflow,
+        loss_fn=loss_fn
     )
     val_preds = predict(model, val_dataset)
 
