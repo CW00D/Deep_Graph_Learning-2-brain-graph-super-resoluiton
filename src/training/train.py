@@ -27,11 +27,11 @@ TrainerFn = Callable[
     [
         torch.nn.Module,
         Dataset,
+        BaseModelArgs,
         Dataset,
-        dict[str, float],
         int,
-        int,
-        bool
+        bool,
+        torch.nn.Module
     ],
     list[tuple[torch.Tensor, torch.Tensor]]
 ]

@@ -42,8 +42,21 @@ def predict(
             x = x.to(DEVICE)
             y = y.to(DEVICE)
 
-            output = get_prediction(model(x))
-            preds.append((output.detach(), y.detach()))
+            try:
+                # Try normal batched inference
+                output = get_prediction(model(x))
+                preds.append((output.detach(), y.detach()))
+
+            except RuntimeError:
+                # Fallback: process sample-by-sample
+                batch_preds = []
+                for i in range(x.shape[0]):
+                    xi = x[i]
+                    out = get_prediction(model(xi))
+                    batch_preds.append(out)
+
+                output = torch.stack(batch_preds)
+                preds.append((output.detach(), y.detach()))
 
     return preds
 

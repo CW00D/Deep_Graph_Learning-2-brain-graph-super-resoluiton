@@ -14,6 +14,7 @@ class GraphUnpool(nn.Module):
             dtype=X.dtype
         )
         new_X[idx] = X
+
         return A, new_X
 
 
@@ -26,18 +27,26 @@ class GraphPool(nn.Module):
         self.sigmoid = nn.Sigmoid()
 
     def forward(self, A, X):
-        scores = self.proj(X)
-        # scores = torch.abs(scores)
-        scores = torch.squeeze(scores)
-        scores = self.sigmoid(scores / 100)
+
+        device = X.device
         num_nodes = A.shape[0]
-        values, idx = torch.topk(scores, int(self.k * num_nodes))
-        new_X = X[idx, :]
-        values = torch.unsqueeze(values, -1)
-        new_X = torch.mul(new_X, values)
-        A = A[idx, :]
-        A = A[:, idx]
-        return A, new_X, idx
+
+        # Compute scores for each node
+        scores = self.sigmoid(torch.abs(self.proj(X)) / 100) # [num_nodes, 1]
+        k_num = int(self.k * num_nodes)
+
+        # Select top-k nodes
+        values, idx = torch.topk(scores.squeeze(-1), k_num) # [k_num]
+        values = values.unsqueeze(-1) # [k_num,1]
+
+        # Scale features by score
+        new_X = X[idx, :] * values # [k_num, feature_dim]
+
+        # Reduce adjacency to selected nodes
+        new_A = A[idx, :]
+        new_A = new_A[:, idx]
+
+        return new_A.to(device), new_X.to(device), idx.to(device)
 
 
 class GCN(nn.Module):
@@ -48,7 +57,6 @@ class GCN(nn.Module):
         self.drop = nn.Dropout(p=0)
 
     def forward(self, A, X):
-
         X = self.drop(X)
         X = torch.matmul(A, X)
         X = self.proj(X)
@@ -83,8 +91,8 @@ class GraphUnet(nn.Module):
         for i in range(self.l_n):
 
             X = self.down_gcns[i](A, X)
-            adj_ms.append(A)
             down_outs.append(X)
+            adj_ms.append(A.clone())
             A, X, idx = self.pools[i](A, X)
             indices_list.append(idx)
         X = self.bottom_gcn(A, X)
