@@ -127,6 +127,17 @@ def run_3_fold_cross_validation(
             loss_fn
         )
 
+        # Remove padding if used
+        padding = getattr(model_args, "padding", 0)
+        if padding > 0:
+            output_mats_arr = [
+                (
+                    pred[:, padding:-padding, padding:-padding],
+                    gt[:, padding:-padding, padding:-padding],
+                )
+                for pred, gt in output_mats_arr
+            ]
+
         output_mats_all_folds.append(output_mats_arr)
         val_indices_all_folds.append(val_idx)
     

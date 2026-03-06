@@ -229,7 +229,7 @@ def train_fold_agsr(
     val_dataset_prepared = prepare_agsr_inputs(val_dataset, model_args)
     val_preds = predict(model, val_dataset_prepared)
 
-    return val_preds 
+    return val_preds
 
 
 def compute_metrics(
@@ -331,7 +331,7 @@ def train_full_and_predict(
         torch.tensor(hr_train, dtype=torch.float32)
     )
 
-    model = AGSRNet(model_args.ks, model_args)
+    model = AGSRNet(model_args)
 
     # Train model on full dataset (no validation, no fold_id)
     model = train_agsr(
