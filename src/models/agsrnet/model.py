@@ -26,8 +26,11 @@ class AGSRNet(nn.Module):
     def forward(self, lr, lr_dim, hr_dim):
         with torch.autograd.set_detect_anomaly(True):
 
-            I = torch.eye(self.lr_dim).type(torch.FloatTensor)
-            A = normalize_adj_torch(lr).type(torch.FloatTensor)
+            # Need to make sure new tensors are put on the same device
+            device = lr.device
+
+            I = torch.eye(self.lr_dim, device=device, dtype=torch.float32)
+            A = normalize_adj_torch(lr).to(device=device, dtype=torch.float32)
 
             self.net_outs, self.start_gcn_outs = self.net(A, I)
 
