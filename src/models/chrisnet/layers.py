@@ -1,4 +1,4 @@
-# The architectural layers for the AGSRNet model
+# Architectural layers for ChrisNet (NeuroSRGAN)
 
 # Third party imports
 import torch
@@ -11,7 +11,7 @@ def glorot_init(input_dim: int, output_dim: int) -> torch.Tensor:
 
     Params:
         input_dim: Number of input features
-    output_dim: Number of output features
+        output_dim: Number of output features
     Returns:
         Tensor of shape (input_dim, output_dim) initialized with
             Glorot uniform distribution
@@ -85,6 +85,80 @@ class GSRLayer(torch.nn.Module):
         X_out = symmetrize_with_identity(X_out)
 
         return adj, torch.abs(X_out)
+
+
+class CommunityAwareSRLayer(torch.nn.Module):
+    """
+    Community-Aware Spectral Super-Resolution layer [Novel contribution 1]
+
+    Wraps GSRLayer and adds learned per-community residual corrections.
+    After the global spectral SR step, each community k contributes a
+    low-rank correction to the adjacency:
+
+        Z_HR = Z_global + sum_k alpha_k * (Z_global @ W_k) * mask_k
+
+    where W_k = U_k @ V_k.T is a rank-r factorisation and alpha_k are
+    softmax-normalised per-community weights.
+
+    V_k is initialised to zeros so all corrections are zero at init,
+    ensuring training begins from the GSRLayer solution. U_k is
+    initialised with small random noise (scale 0.001) for symmetry breaking.
+    """
+    def __init__(self, hr_dim: int, k: int, rank: int = 16) -> None:
+        """
+        Params:
+            hr_dim: Dimension of the high-resolution graph
+            k: Number of communities
+            rank: Rank of the per-community low-rank correction factors
+        """
+        super().__init__()
+        self.gsr = GSRLayer(hr_dim)
+        self.hr_dim = hr_dim
+        self.k = k
+        self.rank = rank
+
+        self.Us = torch.nn.ParameterList([
+            torch.nn.Parameter(torch.randn(hr_dim, rank) * 0.001)
+            for _ in range(k)
+        ])
+        self.Vs = torch.nn.ParameterList([
+            torch.nn.Parameter(torch.zeros(hr_dim, rank))
+            for _ in range(k)
+        ])
+        self.alphas = torch.nn.Parameter(torch.ones(k) / k)
+
+    def forward(
+            self,
+            A: torch.Tensor,
+            X: torch.Tensor,
+            masks: list[torch.Tensor]
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Perform community-aware spectral SR
+
+        Params:
+            A: Low-resolution adjacency matrix of shape (lr_dim, lr_dim)
+            X: Feature matrix of shape (lr_dim, hr_dim) from GraphUnet
+            masks: List of k binary community masks, each of shape (hr_dim, hr_dim)
+        Returns:
+            out_adj: Corrected HR adjacency matrix of shape (hr_dim, hr_dim)
+            X_out: Symmetrized adjacency representation of shape (hr_dim, hr_dim)
+        """
+        adj, _ = self.gsr(A, X)
+
+        out_adj = adj.clone()
+        alpha = torch.softmax(self.alphas, dim=0)
+
+        for i in range(self.k):
+            W_k = self.Us[i] @ self.Vs[i].T           # (hr_dim, hr_dim) low-rank
+            Z_k = adj * masks[i]                        # community-masked adjacency
+            correction_k = (Z_k @ W_k) * masks[i]
+            out_adj = out_adj + alpha[i] * correction_k
+
+        X_out = out_adj @ out_adj.T
+        X_out = symmetrize_with_identity(X_out)
+
+        return out_adj, torch.abs(X_out)
 
 
 class GraphConvolution(torch.nn.Module):

@@ -16,6 +16,7 @@ numpy==2.4
 pandas==2.3
 pillow==12.1
 python-dateutil==2.9
+python-louvain==0.16
 scikit-learn==1.8
 scipy==1.17
 setuptools==82.0

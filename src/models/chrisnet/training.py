@@ -1,4 +1,4 @@
-# File to train the agsrnet model architecture as a baseline for evaluation
+# Training utilities for ChrisNet (NeuroSRGAN)
 
 # Third party imports
 import numpy as np
@@ -7,15 +7,19 @@ from torch.utils.data import DataLoader
 
 # Local imports
 from src.datasets import BrainDataset
-from src.models.agsrnet.config import AGSRArgs
-from src.models.agsrnet.model import (
-    AGSRNet,
-    Discriminator,
-    gaussian_noise_layer
+from src.models.chrisnet.config import ChrisNetArgs
+from src.models.chrisnet.model import (
+    ChrisNet,
+    StandardDiscriminator,
+    TopologyAwareDiscriminator,
+    gaussian_noise_layer,
+    to_networkx,
+    compute_topo_features,
 )
-from src.models.agsrnet.preprocessing import (
-    prepare_agsr_inputs,
-    prepare_tensors
+from src.models.chrisnet.preprocessing import (
+    compute_community_masks,
+    prepare_chrisnet_inputs,
+    prepare_tensors,
 )
 from src.training.logging import log_metrics_fold
 from src.training.predict import predict
@@ -25,51 +29,90 @@ from src.utils.metrics import get_metrics
 DEVICE, PIN_MEMORY = get_device()
 
 
-def _train_agsr_step(
-    model: torch.nn.Module,
-    netD: torch.nn.Module,
-    lr_t: torch.Tensor,
-    padded_hr: torch.Tensor,
-    optimizerG: torch.optim.Optimizer,
-    optimizerD: torch.optim.Optimizer,
-    args: AGSRArgs,
-    loss_fn: torch.nn.Module | None = None,
-) -> float:
+def _precompute_gt_topo(
+        dataset: BrainDataset,
+        args: ChrisNetArgs
+    ) -> list[torch.Tensor]:
+    """
+    Pre-compute ground-truth topology features for every sample in the dataset.
+    Caching avoids recomputing expensive shortest-path computations each epoch.
+
+    Params:
+        dataset: BrainDataset containing LR-HR pairs
+        args: ChrisNetArgs with padding info
+    Returns:
+        List of topology tensors [SWI, GE, Q] of shape (3,), one per sample
+    """
+    gt_topos = []
+    loader = DataLoader(dataset, batch_size=1, shuffle=False)
+
+    for _, hr_np in loader:
+        _, padded_hr = prepare_tensors(
+            hr_np.squeeze(0).numpy(),
+            hr_np.squeeze(0).numpy(),
+            args
+        )
+        G = to_networkx(padded_hr)
+        swi, ge, q = compute_topo_features(G)
+        gt_topos.append(
+            torch.tensor([swi, ge, q], dtype=torch.float32, device=DEVICE)
+        )
+
+    return gt_topos
+
+
+def _train_chrisnet_step(
+        model: ChrisNet,
+        netD: torch.nn.Module,
+        lr_t: torch.Tensor,
+        padded_hr: torch.Tensor,
+        masks: list[torch.Tensor] | None,
+        gt_topo: torch.Tensor | None,
+        optimizerG: torch.optim.Optimizer,
+        optimizerD: torch.optim.Optimizer,
+        args: ChrisNetArgs,
+        loss_fn: torch.nn.Module | None = None,
+    ) -> float:
     """
     Perform one training step for a single LR-HR sample, including
     generator and discriminator updates
 
     Params:
-        model: AGSRNet generator model
-        netD: Discriminator model
-        lr_t: Low-resolution input tensor, shape (LR_dim, LR_dim)
-        padded_hr: Padded high-resolution target tensor, shape (HR_dim, HR_dim)
+        model: ChrisNet generator
+        netD: Discriminator (StandardDiscriminator or TopologyAwareDiscriminator)
+        lr_t: LR input tensor of shape (lr_dim, lr_dim)
+        padded_hr: Padded HR target tensor of shape (hr_dim, hr_dim)
+        masks: Per-sample community masks (K tensors of shape (hr_dim, hr_dim)),
+            or None for variants that do not use community structure
+        gt_topo: Pre-computed topology features [SWI, GE, Q] for the HR target,
+            or None for variants that do not use the topology discriminator
         optimizerG: Optimizer for the generator
         optimizerD: Optimizer for the discriminator
-        args: AGSRArgs dataclass containing hyperparameters
-        loss_fn: The intended loss function to minimize
-            Expect None for AGSRNet since the objective is hardcoded
+        args: ChrisNetArgs hyperparameters
+        loss_fn: Unused; present for API consistency. Must be None
     Returns:
-        float: Total generator + reconstruction loss for this step
+        Total generator + reconstruction loss for this step
     """
     if loss_fn is not None:
-        raise ValueError("No loss_fn parameter is expected for AGSRNet")
+        raise ValueError("No loss_fn parameter is expected for ChrisNet")
 
     mse_loss_fn = torch.nn.MSELoss()
     bce_loss_fn = torch.nn.BCELoss()
 
-    # Make sure all tensors are on the same device for the forward pass
     lr_t = lr_t.to(DEVICE)
     padded_hr = padded_hr.to(DEVICE)
 
     # Forward pass
-    model_outputs, net_outs, start_gcn_outs, _ = model(lr_t)
+    model_outputs, net_outs, start_gcn_outs, _ = model(lr_t, masks)
 
+    # Spectral alignment loss: align GSR weights with HR eigenvectors
     device = padded_hr.device
     _, eig_vecs = torch.linalg.eigh(padded_hr.cpu())
     eig_vecs = eig_vecs.to(device)
 
-    weights = model.layer.weights.to(device)
+    # Access GSR weights through the correct sub-layer
+    gsr_layer = model.layer.gsr if hasattr(model.layer, 'gsr') else model.layer
+    weights = gsr_layer.weights.to(device)
 
     mse_loss = (
         args.lmbda * mse_loss_fn(net_outs, start_gcn_outs)
@@ -77,10 +120,19 @@ def _train_agsr_step(
         + mse_loss_fn(weights, eig_vecs)
     )
 
-    # Discriminator
+    # Discriminator update
     optimizerD.zero_grad()
-    d_real = netD(model_outputs.detach())
-    d_fake = netD(gaussian_noise_layer(padded_hr, args))
+    noisy_hr = gaussian_noise_layer(padded_hr, args)
+
+    if isinstance(netD, TopologyAwareDiscriminator):
+        # For the real sample (model output): compute topo fresh
+        d_real = netD(model_outputs.detach(), topo=None)
+        # For the fake sample (noisy GT): use pre-computed GT topo
+        d_fake = netD(noisy_hr, topo=gt_topo)
+    else:
+        d_real = netD(model_outputs.detach())
+        d_fake = netD(noisy_hr)
+
     dc_loss = (
         bce_loss_fn(d_real, torch.ones_like(d_real))
         + bce_loss_fn(d_fake, torch.zeros_like(d_fake))
@@ -88,9 +140,15 @@ def _train_agsr_step(
     dc_loss.backward()
     optimizerD.step()
 
-    # Generator
+    # Generator update
     optimizerG.zero_grad()
-    d_fake_gen = netD(gaussian_noise_layer(padded_hr, args))
+    noisy_hr_gen = gaussian_noise_layer(padded_hr, args)
+
+    if isinstance(netD, TopologyAwareDiscriminator):
+        d_fake_gen = netD(noisy_hr_gen, topo=gt_topo)
+    else:
+        d_fake_gen = netD(noisy_hr_gen)
+
     gen_loss = bce_loss_fn(d_fake_gen, torch.ones_like(d_fake_gen))
     (gen_loss + mse_loss).backward()
     optimizerG.step()
@@ -98,30 +156,31 @@ def _train_agsr_step(
     return (gen_loss + mse_loss).item()
 
 
-# TODO: Consider implementing early stopping or scheduling using val_dataset
-def train_agsr(
-    model: torch.nn.Module,
-    train_dataset: BrainDataset,
-    model_args: AGSRArgs,
-    val_dataset: BrainDataset | None = None,
-    fold_id: int | None = None,
-    log_to_mlflow: bool = False,
-    loss_fn: torch.nn.Module | None = None,
-) -> torch.nn.Module:
+def train_chrisnet(
+        model: ChrisNet,
+        train_dataset: BrainDataset,
+        model_args: ChrisNetArgs,
+        val_dataset: BrainDataset | None = None,
+        fold_id: int | None = None,
+        log_to_mlflow: bool = False,
+        loss_fn: torch.nn.Module | None = None,
+    ) -> ChrisNet:
     """
-    Train AGSR-Net generator with optional validation and MLflow logging
+    Train ChrisNet generator with optional validation and MLflow logging.
+
+    Community masks and (for topology variants) GT topology features are
+    precomputed once before training begins and cached for all epochs.
 
     Params:
-        model: AGSRNet instance to train
+        model: ChrisNet instance to train
         train_dataset: Training BrainDataset
-        model_args: AGSRArgs hyperparameters
+        model_args: ChrisNetArgs hyperparameters
         val_dataset: Optional validation BrainDataset
         fold_id: Optional fold ID for logging
         log_to_mlflow: If True, log per-epoch metrics to MLflow
-        loss_fn: The intended loss function to minimize
-            Expect None for AGSRNet since the objective is hardcoded
+        loss_fn: Unused; must be None
     Returns:
-        torch.nn.Module: Trained model
+        Trained ChrisNet model
     """
     model.to(DEVICE)
 
@@ -130,51 +189,79 @@ def train_agsr(
         lr=model_args.lr,
         weight_decay=model_args.weight_decay
     )
-    netD = Discriminator(model_args).to(DEVICE)
+
+    # Choose discriminator based on variant
+    use_topo_disc = model_args.variant in ('full', 'topology_only')
+    use_community = model_args.variant in ('full', 'community_only')
+
+    if use_topo_disc:
+        netD = TopologyAwareDiscriminator(model_args).to(DEVICE)
+    else:
+        netD = StandardDiscriminator(model_args).to(DEVICE)
+
     optimizerD = torch.optim.Adam(
         netD.parameters(),
         lr=model_args.lr,
         weight_decay=model_args.weight_decay
     )
 
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=model_args.batch_size,
-        shuffle=True,
-        pin_memory=PIN_MEMORY
+    # Pre-compute community masks (one list of K tensors per training sample)
+    train_masks: list[list[torch.Tensor] | None] = []
+    train_loader_raw = DataLoader(
+        train_dataset, batch_size=1, shuffle=False, pin_memory=PIN_MEMORY
     )
+    for lr_np, _ in train_loader_raw:
+        if use_community:
+            train_masks.append(
+                compute_community_masks(lr_np.squeeze(0).numpy(), model_args)
+            )
+        else:
+            train_masks.append(None)
+
+    # Pre-compute GT topology features for topology-aware discriminator
+    gt_topos: list[torch.Tensor | None]
+    if use_topo_disc:
+        gt_topos = _precompute_gt_topo(train_dataset, model_args)
+    else:
+        gt_topos = [None] * len(train_dataset)
+
+    sample_indices = list(range(len(train_dataset)))
 
     for epoch in range(model_args.epochs):
         model.train()
         epoch_loss = []
 
-        for lr_np, hr_np in train_loader:
+        np.random.shuffle(sample_indices)
+
+        for sample_idx in sample_indices:
+            lr_np, hr_np = train_dataset[sample_idx]
             lr_t, padded_hr = prepare_tensors(
-                lr_np.squeeze(0).numpy(),
-                hr_np.squeeze(0).numpy(),
+                lr_np.numpy(),
+                hr_np.numpy(),
                 model_args
             )
 
             epoch_loss.append(
-                _train_agsr_step(
+                _train_chrisnet_step(
                     model,
                     netD,
                     lr_t,
                     padded_hr,
-                    optimizerG,
-                    optimizerD,
-                    model_args,
-                    loss_fn
+                    masks=train_masks[sample_idx],
+                    gt_topo=gt_topos[sample_idx],
+                    optimizerG=optimizerG,
+                    optimizerD=optimizerD,
+                    args=model_args,
+                    loss_fn=loss_fn,
                 )
             )
 
-        # Compute metrics per epoch
         train_metrics = compute_metrics(model, train_dataset, model_args)
         val_metrics = {}
         if val_dataset is not None:
             val_metrics = compute_metrics(model, val_dataset, model_args)
 
-        if log_to_mlflow:    
+        if log_to_mlflow:
             log_metrics_fold(
                 epoch,
                 fold_id if fold_id is not None else -1,
@@ -182,7 +269,6 @@ def train_agsr(
                 val_metrics
             )
 
-        # Consider removing printing if too verbose
         print(
             f"Epoch {epoch+1}/{model_args.epochs}, "
             f"Loss={np.mean(epoch_loss):.5f}"
@@ -194,30 +280,31 @@ def train_agsr(
     return model
 
 
-def train_fold_agsr(
-    model: torch.nn.Module,
-    train_dataset: BrainDataset,
-    model_args: AGSRArgs,
-    val_dataset: BrainDataset | None = None,
-    fold_id: int | None = None,
-    log_to_mlflow: bool = True,
-    loss_fn: torch.nn.Module | None = None
-) -> list[tuple[torch.Tensor, torch.Tensor]]:
+def train_fold_chrisnet(
+        model: ChrisNet,
+        train_dataset: BrainDataset,
+        model_args: ChrisNetArgs,
+        val_dataset: BrainDataset | None = None,
+        fold_id: int | None = None,
+        log_to_mlflow: bool = True,
+        loss_fn: torch.nn.Module | None = None,
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """
-    Train AGSR-Net on a cross-validation fold and return validation predictions
+    Train ChrisNet on a cross-validation fold and return validation predictions
 
     Params:
-        model: AGSRNet instance to train
+        model: ChrisNet instance to train
         train_dataset: Training BrainDataset
+        model_args: ChrisNetArgs hyperparameters
         val_dataset: Validation BrainDataset
-        model_args: AGSRArgs hyperparameters
         fold_id: Fold identifier for logging
         log_to_mlflow: If True, log metrics to MLflow
+        loss_fn: Unused; must be None
     Returns:
-        list[tuple[torch.Tensor, torch.Tensor]]:
-            Validation predictions paired with ground truth
+        Validation predictions paired with ground truth,
+            list of (pred, target) tensor tuples
     """
-    model = train_agsr(
+    model = train_chrisnet(
         model,
         train_dataset,
         model_args,
@@ -226,77 +313,78 @@ def train_fold_agsr(
         log_to_mlflow=log_to_mlflow,
         loss_fn=loss_fn,
     )
-    val_dataset_prepared = prepare_agsr_inputs(val_dataset, model_args)
-    val_preds = predict(model, val_dataset_prepared)
+
+    val_prepared, _ = prepare_chrisnet_inputs(val_dataset, model_args)
+    val_preds = predict(model, val_prepared)
 
     return val_preds
 
 
 def compute_metrics(
-        model: torch.nn.Module,
+        model: ChrisNet,
         dataset: BrainDataset,
-        args: AGSRArgs
+        args: ChrisNetArgs
     ) -> dict[str, float]:
     """
     Compute evaluation metrics for a dataset using the generator model
 
     Params:
-        model: Trained AGSRNet generator
+        model: Trained ChrisNet generator
         dataset: BrainDataset containing LR-HR pairs
-        args: AGSRArgs with padding, lr_dim, hr_dim
+        args: ChrisNetArgs with padding, lr_dim, hr_dim, and community params
     Returns:
-        dict[str, float]: Computed metrics (e.g., MSE, PSNR) for the dataset
+        Computed metrics (e.g., MAE, PCC) for the dataset
     """
-    loader = DataLoader(
-        dataset,
-        batch_size=1,
-        shuffle=False,
-        pin_memory=PIN_MEMORY
-    )
+    use_community = args.variant in ('full', 'community_only')
+
+    loader = DataLoader(dataset, batch_size=1, shuffle=False, pin_memory=PIN_MEMORY)
     model.eval()
     mats_arr = []
+
     with torch.no_grad():
         for lr_np, hr_np in loader:
-            lr_t, padded_hr = prepare_tensors(
-                lr_np.squeeze(0).numpy(),
-                hr_np.squeeze(0).numpy(),
-                args
-            )
-            preds, _, _, _ = model(lr_t)
+            lr_arr = lr_np.squeeze(0).numpy()
+            lr_t, padded_hr = prepare_tensors(lr_arr, hr_np.squeeze(0).numpy(), args)
+
+            masks = compute_community_masks(lr_arr, args) if use_community else None
+            preds, _, _, _ = model(lr_t, masks)
             mats_arr.append((preds.unsqueeze(0), padded_hr.unsqueeze(0)))
+
     return get_metrics(mats_arr, final_metrics=False)
 
 
 def predict_from_arrays(
-    model: torch.nn.Module,
-    lr_arrays: np.ndarray,
-    model_args: AGSRArgs
-) -> np.ndarray:
+        model: ChrisNet,
+        lr_arrays: np.ndarray,
+        model_args: ChrisNetArgs
+    ) -> np.ndarray:
     """
     Predict high-resolution outputs from low-resolution arrays
 
     Params:
-        model: Trained AGSRNet generator
-        lr_arrays: NumPy array of LR inputs, shape (N, LR_dim, LR_dim)
-        model_args: AGSRArgs containing hr_dim and padding info
+        model: Trained ChrisNet generator
+        lr_arrays: NumPy array of LR inputs, shape (N, lr_dim, lr_dim)
+        model_args: ChrisNetArgs containing hr_dim, padding, and community params
     Returns:
-        np.ndarray: Predicted HR arrays of shape (N, center_dim, center_dim)
+        Predicted HR arrays of shape (N, center_dim, center_dim)
     """
+    use_community = model_args.variant in ('full', 'community_only')
+
     model.eval()
     n_samples = len(lr_arrays)
     padding = model_args.padding
     hr_dim = model_args.hr_dim
-    center_dim = hr_dim - 2 * padding  # e.g., 268
+    center_dim = hr_dim - 2 * padding  # e.g. 268
 
     hr_predictions = np.zeros(
-        (n_samples, center_dim, center_dim),
-        dtype=np.float32
+        (n_samples, center_dim, center_dim), dtype=np.float32
     )
 
     with torch.no_grad():
         for i, lr_np in enumerate(lr_arrays):
             lr_t = torch.tensor(lr_np, dtype=torch.float32, device=DEVICE)
-            preds, _, _, _ = model(lr_t)
+            masks = compute_community_masks(lr_np, model_args) if use_community else None
+            preds, _, _, _ = model(lr_t, masks)
             pred_np = preds.detach().cpu().numpy()
             hr_predictions[i] = pred_np[
                 padding:padding + center_dim,
@@ -307,43 +395,37 @@ def predict_from_arrays(
 
 
 def train_full_and_predict(
-    lr_train: np.ndarray,
-    hr_train: np.ndarray,
-    lr_test: np.ndarray,
-    model_args: AGSRArgs
-) -> np.ndarray:
+        lr_train: np.ndarray,
+        hr_train: np.ndarray,
+        lr_test: np.ndarray,
+        model_args: ChrisNetArgs
+    ) -> np.ndarray:
     """
-    Train AGSR-Net on full training data, then predict HR for test LR arrays
+    Train ChrisNet on full training data, then predict HR for test LR arrays
 
     Params:
-        lr_train: NumPy array of LR training samples,
-            shape (N_train, LR_dim, LR_dim)
-        hr_train: NumPy array of HR training samples,
-            shape (N_train, center_dim, center_dim)
-        lr_test: NumPy array of LR test samples,
-            shape (N_test, LR_dim, LR_dim)
-        model_args: AGSRArgs instance with training hyperparameters
+        lr_train: NumPy array of LR training samples, shape (N_train, lr_dim, lr_dim)
+        hr_train: NumPy array of HR training samples, shape (N_train, center_dim, center_dim)
+        lr_test: NumPy array of LR test samples, shape (N_test, lr_dim, lr_dim)
+        model_args: ChrisNetArgs instance with training hyperparameters
     Returns:
-        np.ndarray: Predicted HR arrays, shape (N_test, center_dim, center_dim)
+        Predicted HR arrays, shape (N_test, center_dim, center_dim)
     """
     full_train_dataset = BrainDataset(
         torch.tensor(lr_train, dtype=torch.float32),
         torch.tensor(hr_train, dtype=torch.float32)
     )
 
-    model = AGSRNet(model_args)
+    model = ChrisNet(model_args)
 
-    # Train model on full dataset (no validation, no fold_id)
-    model = train_agsr(
+    model = train_chrisnet(
         model,
         full_train_dataset,
         model_args,
         val_dataset=None,
         fold_id=None,
         log_to_mlflow=False,
-        loss_fn=None # This will default to the hardcoded functions for AGSRNet
+        loss_fn=None,
     )
 
-    hr_predictions = predict_from_arrays(model, lr_test, model_args)
-
-    return hr_predictions
+    return predict_from_arrays(model, lr_test, model_args)

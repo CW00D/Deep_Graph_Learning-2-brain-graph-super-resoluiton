@@ -1,24 +1,36 @@
-# AGSRNet model and associated neural network components
+# ChrisNet (NeuroSRGAN) model and associated neural network components
+
+# Standard library imports
+from typing import Literal
 
 # Third party imports
+import networkx as nx
+import numpy as np
 import torch
 import torch.nn.functional as F
+from scipy.sparse.csgraph import shortest_path as sp_shortest_path
 
 # Local imports
-from .layers import GSRLayer, GraphConvolution
+from .layers import CommunityAwareSRLayer, GSRLayer, GraphConvolution
 from .ops import GraphUnet
 from .preprocessing import normalize_adj_torch
 
 
-class AGSRNet(torch.nn.Module):
+class ChrisNet(torch.nn.Module):
     """
-    Adversarial Graph Super-Resolution Network (AGSRNet)
-    This model reconstructs a high-resolution graph from a low-resolution
-        adjacency matrix using a combination of graph U-Net, spectral
-        reconstruction, and graph convolution layers
+    ChrisNet (NeuroSRGAN) — Neurodynamics-Informed Spectral Super-Resolution GAN
+
+    Reconstructs a high-resolution brain connectivity graph from a
+    low-resolution adjacency matrix. Extends AGSRNet with two novel
+    contributions selectable via the variant parameter:
+
+        'full'          — CommunityAwareSRLayer + TopologyAwareDiscriminator
+        'community_only'— CommunityAwareSRLayer + StandardDiscriminator
+        'topology_only' — GSRLayer + TopologyAwareDiscriminator
+        'baseline'      — GSRLayer + StandardDiscriminator (≈ AGSRNet)
 
     Params:
-        args: Configuration object containing model hyperparameters
+        args: Configuration object (ChrisNetArgs) containing model hyperparameters
     """
     def __init__(self, args) -> None:
         super().__init__()
@@ -26,11 +38,22 @@ class AGSRNet(torch.nn.Module):
         self.lr_dim = args.lr_dim
         self.hr_dim = args.hr_dim
         self.hidden_dim = args.hidden_dim
+        self.variant: Literal['full', 'community_only', 'topology_only', 'baseline'] = (
+            getattr(args, 'variant', 'full')
+        )
 
         self.ks = args.ks
 
-        # Core layers
-        self.layer = GSRLayer(self.hr_dim)
+        # SR layer: community-aware for full/community_only, plain GSR otherwise
+        if self.variant in ('full', 'community_only'):
+            self.layer = CommunityAwareSRLayer(
+                self.hr_dim,
+                k=args.K_communities,
+                rank=args.rank
+            )
+        else:
+            self.layer = GSRLayer(self.hr_dim)
+
         self.net = GraphUnet(self.ks, self.lr_dim, self.hr_dim)
 
         self.gc1 = GraphConvolution(
@@ -42,35 +65,38 @@ class AGSRNet(torch.nn.Module):
 
     def forward(
             self,
-            lr: torch.Tensor
+            lr: torch.Tensor,
+            masks: list[torch.Tensor] | None = None
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Forward pass of AGSRNet
+        Forward pass of ChrisNet
 
         Params:
             lr: Low-resolution adjacency matrix of shape (lr_dim, lr_dim)
+            masks: List of K binary community masks, each of shape (hr_dim, hr_dim).
+                Required when variant is 'full' or 'community_only'; ignored otherwise
         Returns:
-            z: Reconstructed high-resolution adjacency matrix
+            z: Reconstructed high-resolution adjacency matrix (hr_dim, hr_dim)
             net_outs: Output of the Graph U-Net
             start_gcn_outs: Initial graph convolution outputs
-            outputs: Intermediate adjacency matrix produced by GSRLayer
+            outputs: Intermediate adjacency matrix produced by the SR layer
         """
         device = lr.device
 
         I = torch.eye(self.lr_dim, device=device, dtype=lr.dtype)
-        
-        A = normalize_adj_torch(lr).to(
-            device=device, dtype=torch.float32
-        )
+        A = normalize_adj_torch(lr).to(device=device, dtype=torch.float32)
 
         net_outs, start_gcn_outs = self.net(A, I)
-        outputs, Z = self.layer(A, net_outs)
+
+        if isinstance(self.layer, CommunityAwareSRLayer):
+            outputs, Z = self.layer(A, net_outs, masks)
+        else:
+            outputs, Z = self.layer(A, net_outs)
 
         hidden1 = self.gc1(Z, outputs)
         hidden2 = self.gc2(hidden1, outputs)
-        
-        z = hidden2
 
+        z = hidden2
         z = (z + z.T) / 2
         z.fill_diagonal_(1)
 
@@ -100,18 +126,84 @@ class Dense(torch.nn.Module):
         Apply linear transformation
 
         Params:
-            x: Input tensor of shape (n_nodes, in_features)
+            x: Input tensor of shape (*, in_features)
         Returns:
-            Output tensor of shape (n_nodes, out_features)
+            Output tensor of shape (*, out_features)
         """
         return x @ self.weights
 
 
-class Discriminator(torch.nn.Module):
+def to_networkx(A: torch.Tensor) -> nx.Graph:
     """
-    Discriminator network used in adversarial training
-    The discriminator attempts to distinguish between real and
-        generated high-resolution adjacency matrices
+    Convert a padded HR adjacency tensor to a weighted NetworkX graph,
+    stripping the zero-padded border (26 pixels each side: 320 → 268)
+
+    Params:
+        A: HR adjacency matrix of shape (hr_dim, hr_dim), e.g. (320, 320)
+    Returns:
+        Weighted undirected NetworkX graph on the 268-node core
+    """
+    A_core = A[26:294, 26:294]
+    return nx.from_numpy_array(A_core.detach().cpu().numpy())
+
+
+def compute_topo_features(G: nx.Graph) -> tuple[float, float, float]:
+    """
+    Compute a compact topological fingerprint (SWI, GE, Q) for a graph
+
+    Metrics:
+        SWI: Small-world index = (C / C_rand) / (L / L_rand)
+        GE:  Global efficiency = mean of 1/d(i,j) for i≠j
+        Q:   Modularity via label propagation community detection
+
+    Shortest paths are computed with scipy's C implementation for speed.
+
+    Params:
+        G: Weighted undirected NetworkX graph
+    Returns:
+        Tuple (swi, ge, q) of float topology scalars
+    """
+    A = nx.to_numpy_array(G)
+    N = len(A)
+
+    # All-pairs shortest paths via scipy (faster than NetworkX)
+    dist = sp_shortest_path(A, directed=False, unweighted=True)
+
+    # Global efficiency: mean of 1/d[i,j] for i≠j, treating inf as 0
+    with np.errstate(divide='ignore'):
+        inv_dist = 1.0 / dist
+    inv_dist[~np.isfinite(inv_dist)] = 0.0
+    np.fill_diagonal(inv_dist, 0.0)
+    ge = inv_dist.sum() / (N * (N - 1))
+
+    # Small-world index: (C / C_rand) / (L / L_rand)
+    finite = dist[np.isfinite(dist) & (dist > 0)]
+    L = np.mean(finite) if len(finite) > 0 else 1.0
+    C = nx.average_clustering(G)
+    k_avg = np.mean([d for _, d in G.degree()])
+    if k_avg < 1:
+        swi = 1.0
+    else:
+        C_rand = k_avg / N
+        L_rand = np.log(N) / np.log(k_avg)
+        swi = (C / C_rand) / (L / L_rand) if (C_rand > 0 and L_rand > 0 and L > 0) else 1.0
+
+    # Modularity Q via label propagation
+    G_simple = nx.Graph(G)
+    G_simple.remove_edges_from(nx.selfloop_edges(G_simple))
+    if G_simple.number_of_edges() == 0:
+        q = 0.0
+    else:
+        communities = nx.community.label_propagation_communities(G_simple)
+        q = nx.community.modularity(G_simple, communities)
+
+    return swi, ge, q
+
+
+class StandardDiscriminator(torch.nn.Module):
+    """
+    Standard discriminator operating row-by-row on the hr_dim×hr_dim matrix.
+    Used in 'community_only' and 'baseline' variants (matches AGSRNet behaviour)
 
     Params:
         args: Configuration object containing model hyperparameters
@@ -132,13 +224,12 @@ class Discriminator(torch.nn.Module):
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         """
-        Forward pass of the discriminator
+        Forward pass of the standard discriminator
 
         Params:
-            inputs: Input adjacency matrix
-
+            inputs: Input adjacency matrix of shape (hr_dim, hr_dim)
         Returns:
-            Probability that the input matrix is real
+            Real/fake probability per row, shape (hr_dim, 1)
         """
         dc_den1 = self.relu_1(self.dense_1(inputs))
         dc_den2 = self.relu_2(self.dense_2(dc_den1))
@@ -149,6 +240,71 @@ class Discriminator(torch.nn.Module):
         return torch.abs(output)
 
 
+class TopologyAwareDiscriminator(torch.nn.Module):
+    """
+    Topology-aware discriminator [Novel contribution 2]
+
+    Augments the standard discriminator with a compact topological fingerprint
+    τ(A) = [SWI, GE, Q] computed from the predicted HR adjacency matrix:
+
+        D(A) = Sigmoid(MLP(concat([flatten(A_hr), τ(A)])))
+
+    The three topology scalars capture small-world structure (SWI),
+    global integration efficiency (GE), and community segregation (Q).
+    Used in 'full' and 'topology_only' variants.
+
+    Params:
+        args: Configuration object containing model hyperparameters
+    """
+    def __init__(self, args) -> None:
+        super().__init__()
+
+        hr_dim = args.hr_dim
+
+        self.dense_1 = Dense(hr_dim * hr_dim + 3, hr_dim, args)
+        self.relu_1 = torch.nn.ReLU(inplace=False)
+
+        self.dense_2 = Dense(hr_dim, hr_dim, args)
+        self.relu_2 = torch.nn.ReLU(inplace=False)
+
+        self.dense_3 = Dense(hr_dim, 1, args)
+        self.sigmoid = torch.nn.Sigmoid()
+
+    def forward(
+            self,
+            inputs: torch.Tensor,
+            topo: torch.Tensor | None = None
+        ) -> torch.Tensor:
+        """
+        Forward pass of the topology-aware discriminator
+
+        Params:
+            inputs: Input adjacency matrix of shape (hr_dim, hr_dim)
+            topo: Pre-computed topology features [SWI, GE, Q] of shape (3,).
+                If None, computed fresh from inputs via to_networkx /
+                compute_topo_features (wrapped in torch.no_grad)
+        Returns:
+            Real/fake probability scalar, shape (1, 1)
+        """
+        if topo is None:
+            with torch.no_grad():
+                G = to_networkx(inputs)
+                swi, ge, q = compute_topo_features(G)
+                topo = torch.tensor([swi, ge, q], dtype=torch.float32)
+
+        x = torch.cat(
+            [inputs.flatten(), topo.to(inputs.device)]
+        ).unsqueeze(0)  # (1, hr_dim² + 3)
+
+        dc_den1 = self.relu_1(self.dense_1(x))
+        dc_den2 = self.relu_2(self.dense_2(dc_den1))
+
+        output = self.dense_3(dc_den2)
+        output = self.sigmoid(output)
+
+        return torch.abs(output)  # (1, 1)
+
+
 def gaussian_noise_layer(input_layer: torch.Tensor, args) -> torch.Tensor:
     """
     Add Gaussian noise to an adjacency matrix and enforce symmetry
@@ -157,7 +313,7 @@ def gaussian_noise_layer(input_layer: torch.Tensor, args) -> torch.Tensor:
         input_layer: Input adjacency matrix
         args: Configuration object containing noise parameters
     Returns:
-        Noisy symmetric adjacency matrix
+        Noisy symmetric adjacency matrix with unit diagonal
     """
     noise = torch.empty_like(input_layer).normal_(
         mean=args.mean_gaussian, std=args.std_gaussian
