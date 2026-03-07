@@ -175,7 +175,9 @@ def run_3_fold_cross_validation(
             for metric_name, value in fold_metrics.items():
                 mlflow.log_metric(f"fold{fold}_{metric_name}", value)
 
-    plot_cv_metrics(fold_metrics_list, extra_metrics=["glob_eff", "avg_clust"])
+    plot_cv_metrics(
+        fold_metrics_list, extra_metrics=["mae_glob_eff", "mae_avg_clust"]
+    )
 
     # Aggregate mean ± std metrics across folds
     for key in fold_metrics_list[0].keys():

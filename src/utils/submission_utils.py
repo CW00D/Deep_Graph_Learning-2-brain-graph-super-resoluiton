@@ -62,7 +62,7 @@ def plot_cv_metrics(fold_metrics_list, extra_metrics=None):
         "mae_ec": "MAE (EC)",
         "mae_bc": "MAE (BC)"
     }
-    
+
     # Add your 2 extra measures if they exist in the dict
     if extra_metrics:
         for m in extra_metrics:
@@ -87,10 +87,10 @@ def plot_cv_metrics(fold_metrics_list, extra_metrics=None):
     # 2. Plot Average Across Folds with Standard Deviation
     ax_avg = axes[3]
     all_fold_values = np.array([[m.get(k, 0) for k in internal_keys] for m in fold_metrics_list])
-    
+
     means = np.mean(all_fold_values, axis=0)
     stds = np.std(all_fold_values, axis=0)
-    
+
     ax_avg.bar(display_labels, means, yerr=stds, capsize=5, color=colors[:len(display_labels)], alpha=0.8)
     ax_avg.set_title("Avg. Across Folds")
     ax_avg.tick_params(axis='x', rotation=45)
