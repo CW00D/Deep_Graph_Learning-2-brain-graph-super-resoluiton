@@ -275,8 +275,8 @@ def make_agsr_args():
       "baseline"       - GSRLayer             + StandardDiscriminator (≈ ArgsNet)
     """
     return SimpleNamespace(
-        #variant="full",
-        variant="community_only",
+        variant="full",
+        #variant="community_only",
         #variant="topology_only",
         #variant="baseline",
         lr=0.0001,
@@ -596,8 +596,8 @@ def load_test_data():
     return lr_test
 
 
-def train_full_and_predict(lr_train, hr_train, lr_test, seed=42):
-    """Train AGSR-Net on full training data, then predict HR for test samples."""
+def train_full_and_predict(lr_train, hr_train, lr_test, seed=42, submission_every=10):
+    """Train AGSR-Net on full training data, and generate test submissions every `submission_every` epochs."""
     set_seed(seed)
     agsr_args = make_agsr_args()
 
@@ -613,8 +613,15 @@ def train_full_and_predict(lr_train, hr_train, lr_test, seed=42):
 
     print(f"  Precomputing train masks ({len(lr_train)} subjects)...")
     all_masks = [precompute_masks(lr_train[i], K=7) for i in tqdm(range(len(lr_train)), leave=False)]
+
     print(f"  Precomputing GT topology ({len(hr_train)} subjects)...")
     all_gt_topos = precompute_gt_topology(hr_train, agsr_args.padding)
+
+    print(f"  Precomputing test masks ({len(lr_test)} subjects)...")
+    test_masks = [precompute_masks(lr_test[i], K=7) for i in tqdm(range(len(lr_test)), leave=False)]
+
+    padding = agsr_args.padding
+    n_test = len(lr_test)
 
     for epoch in range(agsr_args.epochs):
         t0 = time.time()
@@ -638,18 +645,21 @@ def train_full_and_predict(lr_train, hr_train, lr_test, seed=42):
 
                 masks_d = [m.to(DEVICE) for m in all_masks[idx]]
                 model_outputs, net_outs, start_gcn_outs, layer_outs = model(
-                    lr_t, agsr_args.lr_dim, agsr_args.hr_dim, masks_d)
+                    lr_t, agsr_args.lr_dim, agsr_args.hr_dim, masks_d
+                )
 
-                mse_loss = (agsr_args.lmbda * mse_loss_fn(net_outs, start_gcn_outs)
-                            + mse_loss_fn(model.layer.gsr.weights, U_hr)
-                            + mse_loss_fn(model_outputs, padded_hr))
+                mse_loss = (
+                    agsr_args.lmbda * mse_loss_fn(net_outs, start_gcn_outs)
+                    + mse_loss_fn(model.layer.gsr.weights, U_hr)
+                    + mse_loss_fn(model_outputs, padded_hr)
+                )
 
                 real_data = model_outputs.detach()
                 fake_data = gaussian_noise_layer(padded_hr, agsr_args)
                 gt_topo = all_gt_topos[idx]
 
-                d_real = netD(real_data)                             # model output — compute topo fresh
-                d_fake = netD(fake_data, topo=gt_topo)              # GT — use cached topo
+                d_real = netD(real_data)
+                d_fake = netD(fake_data, topo=gt_topo)
 
                 dc_loss_real = bce_loss_fn(d_real, torch.ones(1, 1, device=DEVICE))
                 dc_loss_fake = bce_loss_fn(d_fake, torch.zeros(1, 1, device=DEVICE))
@@ -666,25 +676,66 @@ def train_full_and_predict(lr_train, hr_train, lr_test, seed=42):
 
                 epoch_loss.append(generator_loss.item())
 
-            print(f"[Full train] Epoch {epoch + 1}/{agsr_args.epochs} [{time.time()-t0:.1f}s]  loss={np.mean(epoch_loss):.5f}")
+            print(
+                f"[Full train] Epoch {epoch + 1}/{agsr_args.epochs} "
+                f"[{time.time()-t0:.1f}s] loss={np.mean(epoch_loss):.5f}"
+            )
 
-    # Predict on test set
+        # ---- Generate submission every N epochs ----
+        if (epoch + 1) % submission_every == 0:
+            print(f"\n===== Generating submission at epoch {epoch + 1} =====")
+            model.eval()
+
+            hr_predictions = np.zeros((n_test, 268, 268), dtype=np.float32)
+
+            with torch.no_grad():
+                for i in tqdm(range(n_test), desc=f"Predicting test set at epoch {epoch+1}", leave=False):
+                    lr_t = torch.from_numpy(lr_test[i]).float().to(DEVICE)
+                    preds, _, _, _ = model(
+                        lr_t,
+                        agsr_args.lr_dim,
+                        agsr_args.hr_dim,
+                        [m.to(DEVICE) for m in test_masks[i]]
+                    )
+                    pred_np = preds.detach().cpu().numpy()
+
+                    # Extract center 268x268 from padded 320x320
+                    hr_predictions[i] = pred_np[
+                        padding:padding + 268,
+                        padding:padding + 268
+                    ]
+
+            submission_path = f"./submission_epoch_{epoch + 1}.csv"
+            generate_submission(hr_predictions, output_path=submission_path)
+
+            # Optional: save checkpoint too
+            torch.save(model.state_dict(), f"./chrisnet_epoch_{epoch + 1}.pth")
+            print(f"Model checkpoint saved to ./chrisnet_epoch_{epoch + 1}.pth")
+
+            model.train()
+
+    # Final prediction after all epochs
     model.eval()
-    padding = agsr_args.padding
-    n_test = len(lr_test)
     hr_predictions = np.zeros((n_test, 268, 268), dtype=np.float32)
-    test_masks = [precompute_masks(lr_test[i], K=7) for i in range(n_test)]
 
     with torch.no_grad():
         for i in range(n_test):
             lr_t = torch.from_numpy(lr_test[i]).float().to(DEVICE)
-            preds, _, _, _ = model(lr_t, agsr_args.lr_dim, agsr_args.hr_dim, [m.to(DEVICE) for m in test_masks[i]])
+            preds, _, _, _ = model(
+                lr_t,
+                agsr_args.lr_dim,
+                agsr_args.hr_dim,
+                [m.to(DEVICE) for m in test_masks[i]]
+            )
             pred_np = preds.detach().cpu().numpy()
+
             # Extract center 268x268 from padded 320x320
-            hr_predictions[i] = pred_np[padding:padding + 268, padding:padding + 268]
+            hr_predictions[i] = pred_np[
+                padding:padding + 268,
+                padding:padding + 268
+            ]
 
     return hr_predictions
-
 
 def generate_submission(hr_predictions, output_path="./submission.csv"):
     """
@@ -719,9 +770,15 @@ if __name__ == "__main__":
     lr_train, hr_train = load_data()
     run_3_fold_cross_validation(lr_train, hr_train, random_state=SEED)
 
-    # --- Generate test submission ---
+    # --- Generate test submissions during training ---
     print("\n===== Generating Test Submission =====")
     lr_test = load_test_data()
     set_seed(SEED)
-    hr_predictions = train_full_and_predict(lr_train, hr_train, lr_test, seed=SEED)
-    generate_submission(hr_predictions, output_path="./submission.csv")
+    hr_predictions = train_full_and_predict(
+        lr_train,
+        hr_train,
+        lr_test,
+        seed=SEED,
+        submission_every=10
+    )
+    generate_submission(hr_predictions, output_path="./submission_final.csv")
