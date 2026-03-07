@@ -292,7 +292,7 @@ def prepare_chrisnet_inputs(
         lr_t, padded_hr = prepare_tensors(lr_arr, hr_np, args)
         masks = compute_community_masks(lr_arr, args)
 
-        prepared_data.append((lr_t, padded_hr))
+        prepared_data.append((lr_t.cpu(), padded_hr.cpu()))
         all_masks.append(masks)
 
     inputs, targets = zip(*prepared_data)
