@@ -38,5 +38,5 @@ if __name__ == "__main__":
         lr_test,
         model_args
     )
-    
-    generate_submission(hr_predictions, output_path="./submission.csv")
+
+    generate_submission(hr_predictions, output_path="./results/submission.csv")
