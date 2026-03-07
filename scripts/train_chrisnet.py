@@ -1,5 +1,8 @@
-# The main entry point to train AGSRNet and generste predictions and save them
+# The main entry point to train ChrisNet and generate predictions and save them
 # to submission.csv for evaluation
+
+import os
+os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 
 from src.datasets import load_data
 from src.models.chrisnet.config import ChrisNetArgs
