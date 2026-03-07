@@ -179,7 +179,7 @@ def compute_topo_features(G: nx.Graph) -> tuple[float, float, float]:
     # Small-world index: (C / C_rand) / (L / L_rand)
     finite = dist[np.isfinite(dist) & (dist > 0)]
     L = np.mean(finite) if len(finite) > 0 else 1.0
-    C = nx.average_clustering(G)
+    C = nx.approximation.average_clustering(G, trials=500, seed=42)
     k_avg = np.mean([d for _, d in G.degree()])
     if k_avg < 1:
         swi = 1.0
