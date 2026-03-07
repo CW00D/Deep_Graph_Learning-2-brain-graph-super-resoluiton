@@ -22,7 +22,6 @@ from src.models.chrisnet.preprocessing import (
     prepare_tensors,
 )
 from src.training.logging import log_metrics_fold
-from src.training.predict import predict
 from src.utils.core_utils import get_device
 from src.utils.metrics import get_metrics
 
@@ -314,8 +313,18 @@ def train_fold_chrisnet(
         loss_fn=loss_fn,
     )
 
-    val_prepared, _ = prepare_chrisnet_inputs(val_dataset, model_args)
-    val_preds = predict(model, val_prepared)
+    use_community = model_args.variant in ('full', 'community_only')
+
+    model.eval()
+    val_preds = []
+    with torch.no_grad():
+        for i in range(len(val_dataset)):
+            lr_np, hr_np = val_dataset[i]
+            lr_arr = lr_np.numpy()
+            lr_t, padded_hr = prepare_tensors(lr_arr, hr_np.numpy(), model_args)
+            masks = compute_community_masks(lr_arr, model_args) if use_community else None
+            pred, _, _, _ = model(lr_t, masks)
+            val_preds.append((pred.unsqueeze(0).detach(), padded_hr.unsqueeze(0).detach()))
 
     return val_preds
 
