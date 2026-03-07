@@ -24,14 +24,15 @@ def _make_small_graph_pair():
 def test_compute_centrality_errors_matches_shapes():
     pred_mat, gt_mat = _make_small_graph_pair()
     gt_cent = metrics.precompute_gt_centralities(np.array([gt_mat]))[0]
-    mae_bc, mae_ec, mae_pc = metrics._compute_centrality_errors(
+    mae_bc, mae_ec, mae_pc, ge, ac  = metrics._compute_centrality_errors(
         pred_mat,
         gt_mat,
         gt_cent
     )
     # Should return non-negative floats
     assert all(
-        isinstance(x, float) and x >= 0 for x in (mae_bc, mae_ec, mae_pc)
+        isinstance(x, float) and x >= 0
+        for x in (mae_bc, mae_ec, mae_pc, ge, ac)
     )
 
 

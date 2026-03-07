@@ -135,7 +135,13 @@ def test_train_fold_with_final_metrics_centralities():
 
     # Precompute dummy centralities
     dummy_centralities = [
-        {"bc": [0]*16, "ec": [0]*16, "pc": [0]*16} for _ in range(len(hr))
+        {
+            "bc": [0]*16,
+            "ec": [0]*16,
+            "pc": [0]*16,
+            "glob_eff": 0,
+            "avg_clust": 0
+        } for _ in range(len(hr))
     ]
 
     # Compute metrics with centralities

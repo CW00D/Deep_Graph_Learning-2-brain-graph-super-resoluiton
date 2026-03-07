@@ -19,6 +19,7 @@ from src.training.predict import get_prediction, predict
 from src.utils.core_utils import get_device
 from src.utils.metrics import get_metrics, precompute_gt_centralities
 from src.utils.model_args import BaseModelArgs
+from src.utils.submission_utils import generate_submission, plot_cv_metrics
 
 
 DEVICE, PIN_MEMORY = get_device()
@@ -140,10 +141,22 @@ def run_3_fold_cross_validation(
 
         output_mats_all_folds.append(output_mats_arr)
         val_indices_all_folds.append(val_idx)
-    
+
     for fold, (output_mats_arr, val_idx) in enumerate(
         zip(output_mats_all_folds, val_indices_all_folds)
     ):
+        # Extracting the fold predictions & putting them into a single
+        # np.ndarray for submission
+        pred_tensors = [tup[0] for tup in output_mats_arr]
+        all_preds_tensor = torch.cat(pred_tensors, dim=0)
+        hr_predictions = all_preds_tensor.detach().cpu().numpy()
+
+        # Save fold predictions
+        generate_submission(
+            hr_predictions,
+            output_path=f"./results/predictions_fold_{fold+1}.csv"
+        )
+
         if get_final_metrics:
             fold_gt_cache = [all_gt_centralities[i] for i in val_idx]
         else:
@@ -161,6 +174,10 @@ def run_3_fold_cross_validation(
             # Log per-fold metrics
             for metric_name, value in fold_metrics.items():
                 mlflow.log_metric(f"fold{fold}_{metric_name}", value)
+
+    plot_cv_metrics(
+        fold_metrics_list, extra_metrics=["mae_glob_eff", "mae_avg_clust"]
+    )
 
     # Aggregate mean ± std metrics across folds
     for key in fold_metrics_list[0].keys():

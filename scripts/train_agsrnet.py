@@ -23,7 +23,8 @@ if __name__ == "__main__":
         model_args,
         lr_train,
         hr_train,
-        random_state=SEED
+        random_state=SEED,
+        get_final_metrics=True
     )
 
     # --- Generate test submission ---
@@ -37,4 +38,5 @@ if __name__ == "__main__":
         lr_test,
         model_args
     )
-    generate_submission(hr_predictions, output_path="./submission.csv")
+
+    generate_submission(hr_predictions, output_path="./results/submission.csv")

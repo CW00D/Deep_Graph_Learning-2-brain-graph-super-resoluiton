@@ -44,9 +44,7 @@ def get_metrics(
 
     # Initialize lists to store MAEs for each centrality measure
     centrality_errors = {
-        "bc": [],
-        "ec": [],
-        "pc": [],
+        k: [] for k in ["bc", "ec", "pc", "glob_eff", "avg_clust"]
     }
 
     pred_vectors = []
@@ -69,7 +67,7 @@ def get_metrics(
             if final_metrics:
                 gt_cent = gt_centralities_cache[sample_idx]
 
-                bc_err, ec_err, pc_err = _compute_centrality_errors(
+                bc_err, ec_err, pc_err, ge_e, ac_e = _compute_centrality_errors(
                     pred_mat,
                     gt_mat,
                     gt_cent,
@@ -78,6 +76,8 @@ def get_metrics(
                 centrality_errors["bc"].append(bc_err)
                 centrality_errors["ec"].append(ec_err)
                 centrality_errors["pc"].append(pc_err)
+                centrality_errors["glob_eff"].append(ge_e)
+                centrality_errors["avg_clust"].append(ac_e)
 
             sample_idx += 1
 
@@ -91,6 +91,8 @@ def get_metrics(
             "mae_bc": np.mean(centrality_errors["bc"]),
             "mae_ec": np.mean(centrality_errors["ec"]),
             "mae_pc": np.mean(centrality_errors["pc"]),
+            "mae_glob_eff": np.mean(centrality_errors["glob_eff"]),
+            "mae_avg_clust": np.mean(centrality_errors["avg_clust"]),
         })
 
     return metrics
@@ -110,6 +112,8 @@ def precompute_gt_centralities(
                 "bc": betweenness centrality values,
                 "ec": eigenvector centrality values,
                 "pc": PageRank values
+                "glob_eff": Measures network integration capacity
+                "avg_clust": Measures local network modularity
             }
     """
     print("Computing cache...")
@@ -124,6 +128,8 @@ def precompute_gt_centralities(
                 max_iter=1000
             ).values()),
             "pc": list(nx.pagerank(g, weight="weight").values()),
+            "glob_eff": nx.global_efficiency(g),
+            "avg_clust": nx.average_clustering(g, weight="weight")
         })
     return gt_cache
 
@@ -140,6 +146,8 @@ def _compute_centrality_errors(
         - Betweenness centrality (BC)
         - Eigenvector centrality (EC)
         - PageRank centrality (PC)
+        - Global Efficiency: Measures network integration capacity
+        - Average Clustering Coefficient: Measures local network modularity
     If precomputed ground-truth centralities are provided via `gt_cent`,
     they are used directly. Otherwise, centralities for the ground-truth
     graph are computed on the fly.
@@ -154,12 +162,16 @@ def _compute_centrality_errors(
                 - "bc": List[float] (length N)
                 - "ec": List[float] (length N)
                 - "pc": List[float] (length N)
+                - "glob_eff": List[float] (length N)
+                - "avg_clust": List[float] (length N)
             If None, centralities will be computed from `gt_mat`
     Returns:
         Tuple containing:
             - mae_bc: Mean absolute error of betweenness centrality
             - mae_ec: Mean absolute error of eigenvector centrality
             - mae_pc: Mean absolute error of PageRank centrality
+            - err_glob_eff: Absolute error of global efficiency
+            - err_avg_clust: Absolute error of average clustering coefficient
     Raises:
         ValueError: If `pred_mat` and `gt_mat` have mismatched shapes
     """
@@ -179,10 +191,15 @@ def _compute_centrality_errors(
         nx.pagerank(pred_graph, weight="weight").values()
     )
 
+    pred_glob_eff = nx.global_efficiency(pred_graph)
+    pred_avg_clust = nx.average_clustering(pred_graph, weight="weight")
+
     if gt_cent is not None:
         gt_bc = gt_cent["bc"]
         gt_ec = gt_cent["ec"]
         gt_pc = gt_cent["pc"]
+        gt_glob_eff = gt_cent["glob_eff"]
+        gt_avg_clust = gt_cent["avg_clust"]
     else:
         gt_graph = nx.from_numpy_array(gt_mat, edge_attr="weight")
         gt_bc = list(
@@ -198,11 +215,15 @@ def _compute_centrality_errors(
         gt_pc = list(
             nx.pagerank(gt_graph, weight="weight").values()
         )
+        gt_glob_eff = nx.global_efficiency(gt_graph)
+        gt_avg_clust = nx.average_clustering(gt_graph, weight="weight")
 
     return (
         mean_absolute_error(pred_bc, gt_bc),
         mean_absolute_error(pred_ec, gt_ec),
         mean_absolute_error(pred_pc, gt_pc),
+        abs(pred_glob_eff - gt_glob_eff),
+        abs(pred_avg_clust - gt_avg_clust)
     )
 
 
