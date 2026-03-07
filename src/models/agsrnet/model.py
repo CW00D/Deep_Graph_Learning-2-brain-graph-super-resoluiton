@@ -8,8 +8,10 @@ import torch.nn.functional as F
 
 class AGSRNet(nn.Module):
 
-    def __init__(self, ks, args):
+    def __init__(self, args):
         super(AGSRNet, self).__init__()
+
+        ks = args.ks
 
         self.lr_dim = args.lr_dim
         self.hr_dim = args.hr_dim
@@ -21,14 +23,15 @@ class AGSRNet(nn.Module):
         self.gc2 = GraphConvolution(
             self.hidden_dim, self.hr_dim, 0, act=F.relu)
 
-    def forward(self, lr, lr_dim, hr_dim):
+    def forward(self, lr):
         with torch.autograd.set_detect_anomaly(True):
 
-            I = torch.eye(self.lr_dim).type(torch.FloatTensor)
-            A = normalize_adj_torch(lr).type(torch.FloatTensor)
+            I = torch.eye(self.lr_dim, device=lr.device, dtype=lr.dtype)
+            A = normalize_adj_torch(lr).to(
+                device=lr.device, dtype=torch.float32
+            )
 
             self.net_outs, self.start_gcn_outs = self.net(A, I)
-
             self.outputs, self.Z = self.layer(A, self.net_outs)
 
             self.hidden1 = self.gc1(self.Z, self.outputs)

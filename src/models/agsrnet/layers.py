@@ -18,34 +18,37 @@ class GSRLayer(nn.Module):
 
     def __init__(self, hr_dim):
         super(GSRLayer, self).__init__()
-
+        self.hr_dim = hr_dim
         self.weights = torch.from_numpy(
             weight_variable_glorot(hr_dim)).type(torch.FloatTensor)
-        self.weights = torch.nn.Parameter(
+        self.weights = nn.Parameter(
             data=self.weights, requires_grad=True)
 
     def forward(self, A, X):
-        with torch.autograd.set_detect_anomaly(True):
+        device = X.device
 
-            lr = A
-            lr_dim = lr.shape[0]
-            f = X
-            eig_val_lr, U_lr = torch.linalg.eigh(lr, UPLO='U')
+        lr = A
+        lr_dim = lr.shape[0]
+        f = X
+        # Small workaround because eigh is not implemented on MPU
+        eig_val_lr, U_lr = torch.linalg.eigh(lr.cpu(), UPLO='U')
+        U_lr = U_lr.to(device)
 
-            # U_lr = torch.abs(U_lr)
-            eye_mat = torch.eye(lr_dim).type(torch.FloatTensor)
-            s_d = torch.cat((eye_mat, eye_mat), 0)
+        # U_lr = torch.abs(U_lr)
+        eye_mat = torch.eye(lr_dim, device=device, dtype=torch.float32)
+        s_d = torch.cat((eye_mat, eye_mat), dim=0)
 
-            a = torch.matmul(self.weights, s_d)
-            b = torch.matmul(a, torch.t(U_lr))
-            f_d = torch.matmul(b, f)
-            f_d = torch.abs(f_d)
-            f_d = f_d.fill_diagonal_(1)
-            adj = f_d
+        a = torch.matmul(self.weights.to(device), s_d)
+        b = torch.matmul(a, torch.t(U_lr))
+        f_d = torch.matmul(b, f)
+        f_d = torch.abs(f_d)
+        f_d = f_d.fill_diagonal_(1)
+        adj = f_d
 
-            X = torch.mm(adj, adj.t())
-            X = (X + X.t()) / 2
-            X = X.fill_diagonal_(1)
+        X = torch.mm(adj, adj.t())
+        X = (X + X.t()) / 2
+        X = X.fill_diagonal_(1)
+
         return adj, torch.abs(X)
 
 
@@ -72,4 +75,5 @@ class GraphConvolution(nn.Module):
         support = torch.mm(input, self.weight)
         output = torch.mm(adj, support)
         output = self.act(output)
+
         return output

@@ -1,9 +1,6 @@
 # The necessary classes and functions for loading the datasets in data/ to use
 #   for testing our GNNs
 
-# Standard Python library imports
-from typing import Tuple
-
 # Third party imports
 import numpy as np
 import pandas as pd
@@ -42,7 +39,7 @@ class BrainDataset(Dataset):
         """
         return len(self.data)
 
-    def __getitem__(self, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Retrieve a single sample.
 
@@ -55,11 +52,11 @@ class BrainDataset(Dataset):
 
 
 def load_data(
-        hr_path: str = "data/hr_train.csv",
-        lr_path: str = "data/lr_train.csv",
+        hr_path: str | None = "data/hr_train.csv",
+        lr_path: str | None = "data/lr_train.csv",
         hr_dim: int = 268, # Defaults are set to match the provided CSVs
         lr_dim: int = 160
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray | None, np.ndarray | None]:
     """
     Load and reconstruct low-resolution and high-resolution matrices
         from CSV vectorized format
@@ -69,16 +66,20 @@ def load_data(
             lr_train: Array of shape (N, lr_dim, lr_dim)
             hr_train: Array of shape (N, hr_dim, hr_dim)
     """
-    df_hr_train = pd.read_csv(hr_path)
-    df_lr_train = pd.read_csv(lr_path)
+    lr_data = None
+    hr_data = None
 
-    hr_train_vec = df_hr_train.to_numpy()
-    lr_train_vec = df_lr_train.to_numpy()
+    if lr_path is not None:
+        df_lr = pd.read_csv(lr_path)
+        lr_vec = df_lr.to_numpy()
+        lr_data = _reconstruct_matrices(lr_vec, lr_dim)
+    
+    if hr_path is not None:
+        df_hr = pd.read_csv(hr_path)
+        hr_vec = df_hr.to_numpy()
+        hr_data = _reconstruct_matrices(hr_vec, hr_dim)
 
-    hr_train = _reconstruct_matrices(hr_train_vec, hr_dim)
-    lr_train = _reconstruct_matrices(lr_train_vec, lr_dim)
-
-    return lr_train, hr_train
+    return lr_data, hr_data
 
 
 def _reconstruct_matrices(
