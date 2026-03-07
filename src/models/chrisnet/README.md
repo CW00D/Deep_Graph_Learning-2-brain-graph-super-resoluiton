@@ -180,7 +180,7 @@ Variant "baseline" — ≈ ArgsNet:
         No novel contributions
 ```
 
-Selected via `args.variant` in `make_agsr_args()`.
+Selected via `ChrisNetArgs(variant=...)` in `config.py`.
 
 ---
 
@@ -209,32 +209,34 @@ Output `net_outs` has shape 160×320 — each of the 160 LR nodes carries a
 Wraps and extends the original GSRLayer.
 
 ```python
-class CommunityAwareSRLayer(nn.Module):
-    def __init__(self, hr_dim, k, rank=16):
-        self.gsr = GSRLayer(hr_dim)           # unchanged from ArgsNet
-        self.Us = nn.ParameterList([
-            nn.Parameter(torch.randn(hr_dim, rank) * 0.001) for _ in range(k)
+class CommunityAwareSRLayer(torch.nn.Module):
+    def __init__(self, hr_dim: int, k: int, rank: int = 16) -> None:
+        super().__init__()
+        self.gsr = GSRLayer(hr_dim)           # unchanged from AGSRNet
+        self.Us = torch.nn.ParameterList([
+            torch.nn.Parameter(torch.randn(hr_dim, rank) * 0.001) for _ in range(k)
         ])
-        self.Vs = nn.ParameterList([
-            nn.Parameter(torch.zeros(hr_dim, rank)) for _ in range(k)
+        self.Vs = torch.nn.ParameterList([
+            torch.nn.Parameter(torch.zeros(hr_dim, rank)) for _ in range(k)
         ])
-        self.alphas = nn.Parameter(torch.ones(k) / k)
+        self.alphas = torch.nn.Parameter(torch.ones(k) / k)
 
-    def forward(self, A, X, masks):
-        adj, sym = self.gsr(A, X)             # global spectral SR
+    def forward(
+            self, A: torch.Tensor, X: torch.Tensor, masks: list[torch.Tensor]
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+        adj, _ = self.gsr(A, X)               # global spectral SR
 
-        alpha = torch.softmax(self.alphas, dim=0)
         out_adj = adj.clone()
-        for k in range(self.k):
-            W_k = self.Us[k] @ self.Vs[k].T   # (hr_dim × hr_dim) low-rank
-            Z_k = adj * masks[k]               # community-masked adjacency
-            correction_k = (Z_k @ W_k) * masks[k]
-            out_adj = out_adj + alpha[k] * correction_k
+        alpha = torch.softmax(self.alphas, dim=0)
+        for i in range(self.k):
+            W_k = self.Us[i] @ self.Vs[i].T   # (hr_dim × hr_dim) low-rank
+            Z_k = adj * masks[i]               # community-masked adjacency
+            correction_k = (Z_k @ W_k) * masks[i]
+            out_adj = out_adj + alpha[i] * correction_k
 
-        X = torch.mm(out_adj, out_adj.t())
-        X = (X + X.t()) / 2
-        X = X.fill_diagonal_(1)
-        return out_adj, torch.abs(X)
+        X_out = out_adj @ out_adj.T
+        X_out = symmetrize_with_identity(X_out)
+        return out_adj, torch.abs(X_out)
 ```
 
 Note: V initialised to zeros ensures corrections are zero at init. U initialised
@@ -267,24 +269,31 @@ stripped to yield the final 268×268 HR prediction at test time.
 ### 6. `TopologyAwareDiscriminator` — Neurodynamic Critic [NOVEL 2]
 
 ```python
-class TopologyAwareDiscriminator(nn.Module):
-    def __init__(self, args):
+class TopologyAwareDiscriminator(torch.nn.Module):
+    def __init__(self, args) -> None:
+        super().__init__()
         # input: flattened 320×320 matrix + 3 topology scalars = 102403
         self.dense_1 = Dense(args.hr_dim * args.hr_dim + 3, args.hr_dim, args)
-        self.relu_1  = nn.ReLU()
+        self.relu_1  = torch.nn.ReLU(inplace=False)
         self.dense_2 = Dense(args.hr_dim, args.hr_dim, args)
-        self.relu_2  = nn.ReLU()
+        self.relu_2  = torch.nn.ReLU(inplace=False)
         self.dense_3 = Dense(args.hr_dim, 1, args)
-        self.sigmoid = nn.Sigmoid()
+        self.sigmoid = torch.nn.Sigmoid()
 
-    def forward(self, inputs, topo=None):
+    def forward(
+            self, inputs: torch.Tensor, topo: torch.Tensor | None = None
+        ) -> torch.Tensor:
         if topo is None:
             with torch.no_grad():
                 G = to_networkx(inputs)        # strips padding: A[26:294, 26:294]
                 swi, ge, q = compute_topo_features(G)
-                topo = torch.tensor([swi, ge, q])
-        x = torch.cat([inputs.flatten(), topo]).unsqueeze(0)
-        ...
+                topo = torch.tensor([swi, ge, q], dtype=torch.float32)
+        x = torch.cat(
+            [inputs.flatten(), topo.to(inputs.device)]
+        ).unsqueeze(0)                         # (1, hr_dim² + 3)
+        dc_den1 = self.relu_1(self.dense_1(x))
+        dc_den2 = self.relu_2(self.dense_2(dc_den1))
+        return torch.abs(self.sigmoid(self.dense_3(dc_den2)))  # (1, 1)
 ```
 
 During training:
@@ -357,10 +366,11 @@ std_gaussian  = 0.0         # noise disabled
 ## Training Details
 
 - **Optimiser:** Adam (no weight decay) for both G and D
-- **Early stopping:** patience=30 epochs on val PCC; best model weights restored
-- **Data order:** shuffled each epoch (`np.random.shuffle`)
+- **Data order:** index list shuffled each epoch via `np.random.shuffle` (masks stay in sync)
+- **Mask caching:** community masks and GT topology features precomputed once per run before epoch 1
 - **Seed:** 42 (covers Python, NumPy, PyTorch CPU/GPU, cuDNN)
 - **Cross-validation:** 3-fold, `KFold(shuffle=True, random_state=42)`
+- **CUDA determinism:** set `CUBLAS_WORKSPACE_CONFIG=:4096:8` before launching (required when `torch.use_deterministic_algorithms(True)` is active)
 
 ---
 
@@ -410,11 +420,11 @@ Both reported as MAE between predicted and ground-truth values across subjects.
 ## Requirements
 
 ```bash
-pip install -r requirements.txt
+pip install -r gpu_requirements.txt   # GPU (CUDA 12.1)
+pip install -r cpu_requirements.txt   # CPU-only
 ```
 
-Key dependencies: `torch`, `networkx`, `python-louvain`, `scikit-learn`,
-`numpy`, `pandas`, `scipy`, `mlflow`, `tqdm`
+Key new dependency vs AGSRNet: `python-louvain==0.16` (imported as `community`)
 
 ---
 
