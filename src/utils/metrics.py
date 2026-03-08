@@ -45,7 +45,7 @@ def get_metrics(
 
     # Initialize lists to store MAEs for each centrality measure
     centrality_errors = {
-        k: [] for k in ["bc", "ec", "pc", "glob_eff", "avg_clust"]
+        k: [] for k in ["bc", "ec", "pc", "glob_eff", "modularity"]
     }
 
     pred_vectors = []
