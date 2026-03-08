@@ -139,14 +139,20 @@ def _train_chrisnet_step(
     dc_loss.backward()
     optimizerD.step()
 
-    # Generator update
+    # Generator update — pass model_outputs (not noisy GT) so gradients flow
+    # back to the generator through the discriminator
     optimizerG.zero_grad()
-    noisy_hr_gen = gaussian_noise_layer(padded_hr, args)
 
     if isinstance(netD, TopologyAwareDiscriminator):
-        d_fake_gen = netD(noisy_hr_gen, topo=gt_topo)
+        # Topology computation is non-differentiable (numpy/scipy), so detach it.
+        # Gradients still flow through the matrix pathway of the discriminator.
+        with torch.no_grad():
+            G_pred = to_networkx(model_outputs, threshold_pct=netD.threshold_pct)
+            swi, ge, q = compute_topo_features(G_pred)
+            pred_topo = torch.tensor([swi, ge, q], dtype=torch.float32, device=DEVICE)
+        d_fake_gen = netD(model_outputs, topo=pred_topo)
     else:
-        d_fake_gen = netD(noisy_hr_gen)
+        d_fake_gen = netD(model_outputs)
 
     gen_loss = bce_loss_fn(d_fake_gen, torch.ones_like(d_fake_gen))
     (gen_loss + mse_loss).backward()
