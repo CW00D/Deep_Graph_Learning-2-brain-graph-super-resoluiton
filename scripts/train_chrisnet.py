@@ -27,7 +27,7 @@ if __name__ == "__main__":
         lr_train,
         hr_train,
         random_state=SEED,
-        get_final_metrics=True
+        get_final_metrics=False
     )
 
     print("\n===== Generating Test Submission =====")
