@@ -2,6 +2,7 @@
 
 # Standard Python library imports
 from dataclasses import asdict
+from pathlib import Path
 from typing import Callable, Type
 
 # Third party imports
@@ -13,13 +14,17 @@ from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 
 # Local imports
-from src.datasets import BrainDataset
+from src.datasets import BrainDataset, load_checkpoint
 from src.training.logging import log_metrics_fold
 from src.training.predict import get_prediction, predict
 from src.utils.core_utils import get_device
 from src.utils.metrics import get_metrics, precompute_gt_centralities
 from src.utils.model_args import BaseModelArgs
-from src.utils.submission_utils import generate_submission, plot_cv_metrics
+from src.utils.submission_utils import (
+    generate_submission,
+    plot_cv_metrics,
+    save_checkpoint
+)
 
 
 DEVICE, PIN_MEMORY = get_device()
@@ -47,7 +52,9 @@ def run_3_fold_cross_validation(
     random_state: int = 42,
     get_final_metrics: bool = True,
     log_to_mlflow: bool = True,
-    loss_fn: torch.nn.Module | None = None
+    loss_fn: torch.nn.Module | None = None,
+    use_checkpoint: bool = False,
+    start_fold_idx: int = 0
 ) -> None:
     """
     Perform 3-fold cross-validation training and evaluation.
@@ -64,6 +71,11 @@ def run_3_fold_cross_validation(
         make_model_args_fn: A function to return a dataclass with model
             hyperparameters
         loss_fn: The loss function to minimize
+        use_checkpoint: If True, trains from start_fold_idx onwards, loads saved
+            fold indices and fold_metrics_list to work with. If False, starts
+            from scratch - assumes the SAME random_state is used across runs!!
+        start_fold_idx: The fold index to start training from - only used if
+            use_checkpoint is True
     Returns:
         None
     """
@@ -75,8 +87,21 @@ def run_3_fold_cross_validation(
     weight_decay = model_args.weight_decay
 
     if get_final_metrics:
-        print("Precomputing GT centralities for all HR samples...")
-        all_gt_centralities = precompute_gt_centralities(hr_data)
+        gtc_cache_path = Path("./checkpoint/all_gt_centralities.npy")
+        if use_checkpoint and gtc_cache_path.exists():
+            print(f"Loading precomputed GT centralities from {gtc_cache_path}")
+            all_gt_centralities = (
+                load_checkpoint(str(gtc_cache_path))
+            )
+        else:
+            print("Precomputing GT centralities for all HR samples...")
+            all_gt_centralities = precompute_gt_centralities(hr_data)
+
+            print(f"Saving precomputed GT centralities to {gtc_cache_path}")
+            save_checkpoint(
+                data_to_save=all_gt_centralities,
+                output_path=str(gtc_cache_path)
+            )
     else:
         all_gt_centralities = None
 
@@ -100,12 +125,20 @@ def run_3_fold_cross_validation(
         mlflow.log_params(asdict(model_args))
 
     kf = KFold(n_splits=3, shuffle=True, random_state=random_state)
-    fold_metrics_list = []
-    output_mats_all_folds = []
-    val_indices_all_folds = []
+    all_folds = list(kf.split(lr_tensor))
 
-    for fold, (train_idx, val_idx) in enumerate(kf.split(lr_tensor)):
-        print(f"\n===== Fold {fold} =====")
+    metrics_cache_path = Path("./checkpoint/fold_metrics_list.npy")
+    if use_checkpoint and metrics_cache_path.exists():
+        # Use provided start_fold_idx value to truncate saved data
+        fold_metrics_list = load_checkpoint(str(metrics_cache_path))
+        fold_metrics_list = fold_metrics_list[:start_fold_idx]
+    else:
+        fold_metrics_list = []
+        start_fold_idx = 0 # Make sure to start from the beginning
+
+    for fold_idx in range(start_fold_idx, len(all_folds)):
+        train_idx, val_idx = all_folds[fold_idx]
+        print(f"\n===== Fold {fold_idx} =====")
         # split the data
         X_train, X_val = lr_tensor[train_idx], lr_tensor[val_idx]
         Y_train, Y_val = hr_tensor[train_idx], hr_tensor[val_idx]
@@ -123,7 +156,7 @@ def run_3_fold_cross_validation(
             train_dataset,
             model_args,
             val_dataset,
-            fold,
+            fold_idx,
             log_to_mlflow,
             loss_fn
         )
@@ -139,12 +172,6 @@ def run_3_fold_cross_validation(
                 for pred, gt in output_mats_arr
             ]
 
-        output_mats_all_folds.append(output_mats_arr)
-        val_indices_all_folds.append(val_idx)
-
-    for fold, (output_mats_arr, val_idx) in enumerate(
-        zip(output_mats_all_folds, val_indices_all_folds)
-    ):
         # Extracting the fold predictions & putting them into a single
         # np.ndarray for submission
         pred_tensors = [tup[0] for tup in output_mats_arr]
@@ -154,7 +181,7 @@ def run_3_fold_cross_validation(
         # Save fold predictions
         generate_submission(
             hr_predictions,
-            output_path=f"./results/predictions_fold_{fold+1}.csv"
+            output_path=f"./results/predictions_fold_{fold_idx+1}.csv"
         )
 
         if get_final_metrics:
@@ -162,7 +189,7 @@ def run_3_fold_cross_validation(
         else:
             fold_gt_cache = None
 
-        print(f"Calculating metrics for fold-{fold}")
+        print(f"Calculating metrics for fold-{fold_idx}")
         fold_metrics = get_metrics(
             output_mats_arr,
             gt_centralities_cache=fold_gt_cache,
@@ -170,10 +197,15 @@ def run_3_fold_cross_validation(
         )
         fold_metrics_list.append(fold_metrics)
 
+        save_checkpoint(
+            data_to_save=fold_metrics_list,
+            output_path=str(metrics_cache_path)
+        )
+
         if log_to_mlflow:
             # Log per-fold metrics
             for metric_name, value in fold_metrics.items():
-                mlflow.log_metric(f"fold{fold}_{metric_name}", value)
+                mlflow.log_metric(f"fold{fold_idx}_{metric_name}", value)
 
     plot_cv_metrics(
         fold_metrics_list, extra_metrics=["mae_glob_eff", "mae_avg_clust"]

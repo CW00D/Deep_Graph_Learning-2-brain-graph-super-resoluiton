@@ -1,9 +1,13 @@
 # Utilities for submitting model results
 
+# Standard imports 
+from pathlib import Path
+from typing import Any
+
+# Third party imports
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from pathlib import Path
 
 # Local imports
 from src.matrix_vectorizer import MatrixVectorizer
@@ -98,3 +102,13 @@ def plot_cv_metrics(fold_metrics_list, extra_metrics=None):
 
     plt.tight_layout()
     plt.savefig("results/cv_metrics_report.png")
+
+def save_checkpoint(data_to_save: Any, output_path: str) -> None:
+    """
+    Saves any object to disk using NumPy's binary format
+    """
+    output_file = Path(output_path)
+    output_file.parent.mkdir(parents=True, exist_ok=True)  # ensure dir exists
+    
+    np.save(output_file, data_to_save, allow_pickle=True)
+    print(f"Checkpoint saved to {output_file.resolve()}")
