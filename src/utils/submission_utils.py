@@ -98,4 +98,3 @@ def plot_cv_metrics(fold_metrics_list, extra_metrics=None):
 
     plt.tight_layout()
     plt.savefig("results/cv_metrics_report.png")
-    plt.show()
