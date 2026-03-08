@@ -124,11 +124,15 @@ def _train_chrisnet_step(
     noisy_hr = gaussian_noise_layer(padded_hr, args)
 
     if isinstance(netD, TopologyAwareDiscriminator):
-        # For the real sample (model output): compute topo fresh
-        d_real = netD(model_outputs.detach(), topo=None)
-        # For the fake sample (noisy GT): use pre-computed GT topo
+        # Compute pred_topo once and reuse in the generator update below
+        with torch.no_grad():
+            G_pred = to_networkx(model_outputs, threshold_pct=netD.threshold_pct)
+            swi, ge, q = compute_topo_features(G_pred)
+            pred_topo = torch.tensor([swi, ge, q], dtype=torch.float32, device=DEVICE)
+        d_real = netD(model_outputs.detach(), topo=pred_topo)
         d_fake = netD(noisy_hr, topo=gt_topo)
     else:
+        pred_topo = None
         d_real = netD(model_outputs.detach())
         d_fake = netD(noisy_hr)
 
@@ -137,25 +141,21 @@ def _train_chrisnet_step(
         + bce_loss_fn(d_fake, torch.zeros_like(d_fake))
     )
     dc_loss.backward()
+    torch.nn.utils.clip_grad_norm_(netD.parameters(), args.grad_clip)
     optimizerD.step()
 
-    # Generator update — pass model_outputs (not noisy GT) so gradients flow
-    # back to the generator through the discriminator
+    # Generator update — pass model_outputs so gradients flow back to the generator.
+    # Reuse pred_topo computed above to avoid a second shortest-path computation.
     optimizerG.zero_grad()
 
     if isinstance(netD, TopologyAwareDiscriminator):
-        # Topology computation is non-differentiable (numpy/scipy), so detach it.
-        # Gradients still flow through the matrix pathway of the discriminator.
-        with torch.no_grad():
-            G_pred = to_networkx(model_outputs, threshold_pct=netD.threshold_pct)
-            swi, ge, q = compute_topo_features(G_pred)
-            pred_topo = torch.tensor([swi, ge, q], dtype=torch.float32, device=DEVICE)
         d_fake_gen = netD(model_outputs, topo=pred_topo)
     else:
         d_fake_gen = netD(model_outputs)
 
     gen_loss = bce_loss_fn(d_fake_gen, torch.ones_like(d_fake_gen))
-    (gen_loss + mse_loss).backward()
+    (args.gen_loss_weight * gen_loss + mse_loss).backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
     optimizerG.step()
 
     return (gen_loss + mse_loss).item()
