@@ -4,6 +4,7 @@
 import networkx as nx
 import numpy as np
 from scipy.stats import pearsonr
+from scipy.sparse.csgraph import shortest_path as sp_shortest_path
 from scipy.spatial.distance import jensenshannon
 from sklearn.metrics import mean_absolute_error
 import torch
@@ -23,7 +24,7 @@ def get_metrics(
         - MAE (flattened adjacency matrices)
         - Pearson correlation coefficient (PCC)
         - Jensen-Shannon distance
-        - (Optional) centrality MAEs
+        - (Optional) centrality MAEs & other chosen MAEs
 
     Params:
         output_graphs_arr: List of (prediction_batch, ground_truth_batch) pairs
@@ -67,17 +68,19 @@ def get_metrics(
             if final_metrics:
                 gt_cent = gt_centralities_cache[sample_idx]
 
-                bc_err, ec_err, pc_err, ge_e, ac_e = _compute_centrality_errors(
-                    pred_mat,
-                    gt_mat,
-                    gt_cent,
+                bc_err, ec_err, pc_err, ge_e, mod_e = (
+                    _compute_centrality_errors(
+                        pred_mat,
+                        gt_mat,
+                        gt_cent,
+                    )
                 )
 
                 centrality_errors["bc"].append(bc_err)
                 centrality_errors["ec"].append(ec_err)
                 centrality_errors["pc"].append(pc_err)
                 centrality_errors["glob_eff"].append(ge_e)
-                centrality_errors["avg_clust"].append(ac_e)
+                centrality_errors["modularity"].append(mod_e)
 
             sample_idx += 1
 
@@ -92,7 +95,7 @@ def get_metrics(
             "mae_ec": np.mean(centrality_errors["ec"]),
             "mae_pc": np.mean(centrality_errors["pc"]),
             "mae_glob_eff": np.mean(centrality_errors["glob_eff"]),
-            "mae_avg_clust": np.mean(centrality_errors["avg_clust"]),
+            "mae_modularity": np.mean(centrality_errors["modularity"]),
         })
 
     return metrics
@@ -113,7 +116,7 @@ def precompute_gt_centralities(
                 "ec": eigenvector centrality values,
                 "pc": PageRank values
                 "glob_eff": Measures network integration capacity
-                "avg_clust": Measures local network modularity
+                "modularity": Measures Q modularity
             }
     """
     print("Computing cache...")
@@ -129,7 +132,7 @@ def precompute_gt_centralities(
             ).values()),
             "pc": list(nx.pagerank(g, weight="weight").values()),
             "glob_eff": nx.global_efficiency(g),
-            "avg_clust": nx.average_clustering(g, weight="weight")
+            "modularity": compute_modularity(g)
         })
     return gt_cache
 
@@ -163,7 +166,7 @@ def _compute_centrality_errors(
                 - "ec": List[float] (length N)
                 - "pc": List[float] (length N)
                 - "glob_eff": List[float] (length N)
-                - "avg_clust": List[float] (length N)
+                - "modularity": List[float] (length N)
             If None, centralities will be computed from `gt_mat`
     Returns:
         Tuple containing:
@@ -171,7 +174,7 @@ def _compute_centrality_errors(
             - mae_ec: Mean absolute error of eigenvector centrality
             - mae_pc: Mean absolute error of PageRank centrality
             - err_glob_eff: Absolute error of global efficiency
-            - err_avg_clust: Absolute error of average clustering coefficient
+            - err_modularity: Absolute error of Q modularity
     Raises:
         ValueError: If `pred_mat` and `gt_mat` have mismatched shapes
     """
@@ -190,16 +193,15 @@ def _compute_centrality_errors(
     pred_pc = list(
         nx.pagerank(pred_graph, weight="weight").values()
     )
-
     pred_glob_eff = nx.global_efficiency(pred_graph)
-    pred_avg_clust = nx.average_clustering(pred_graph, weight="weight")
+    pred_mod = compute_modularity(pred_graph)
 
     if gt_cent is not None:
         gt_bc = gt_cent["bc"]
         gt_ec = gt_cent["ec"]
         gt_pc = gt_cent["pc"]
         gt_glob_eff = gt_cent["glob_eff"]
-        gt_avg_clust = gt_cent["avg_clust"]
+        gt_mod = gt_cent["modularity"]
     else:
         gt_graph = nx.from_numpy_array(gt_mat, edge_attr="weight")
         gt_bc = list(
@@ -216,14 +218,14 @@ def _compute_centrality_errors(
             nx.pagerank(gt_graph, weight="weight").values()
         )
         gt_glob_eff = nx.global_efficiency(gt_graph)
-        gt_avg_clust = nx.average_clustering(gt_graph, weight="weight")
+        gt_mod = compute_modularity(gt_graph)
 
     return (
         mean_absolute_error(pred_bc, gt_bc),
         mean_absolute_error(pred_ec, gt_ec),
         mean_absolute_error(pred_pc, gt_pc),
         abs(pred_glob_eff - gt_glob_eff),
-        abs(pred_avg_clust - gt_avg_clust)
+        abs(pred_mod - gt_mod)
     )
 
 
@@ -247,3 +249,56 @@ def _compute_adjacency_metrics(
         "pcc": pcc,
         "js_distance": jensenshannon(pred_1d_norm, gt_1d_norm),
     }
+
+
+def compute_modularity(g: nx.Graph | nx.DiGraph) -> float:
+    """
+    Computes the modularity (Q) of a graph represented by an adjacency matrix
+    Modularity measures the strength of division of a network into modules 
+        (communities). Networks with high modularity have dense connections 
+        between the nodes within modules but sparse connections between nodes in
+        different modules
+    
+    Params:
+        g: A NetworkX Graph or DiGraph object
+           The function internally simplifies the graph to an undirected,
+           simple graph for community detection
+    Returns:
+        q: The modularity score. Ranges roughly from -0.5 to 1
+           Returns 0.0 if the graph has no edges or is empty
+    Note:
+        This implementation uses the Label Propagation algorithm to detect 
+        communities, which is computationally efficient for large graphs.
+        Note that this algorithm is stochastic and may produce slightly
+        different partitions across multiple runs.
+    """
+    # Simplify graph for community detection
+    g_simple = nx.Graph(g)
+    g_simple.remove_edges_from(nx.selfloop_edges(g_simple))
+    
+    if g_simple.number_of_edges() == 0:
+        return 0.0
+    
+    # Use your chosen community detection algorithm
+    communities = nx.community.label_propagation_communities(g_simple)
+
+    return nx.community.modularity(g_simple, communities)
+
+
+def compute_global_efficiency(mat: np.ndarray) -> float:
+    """
+    Computes global efficiency using SciPy's optimized shortest path
+    Assumes an unweighted graph structure for path calculation
+    """
+    # Ensure it's a sparse-friendly format if your matrix is large
+    dist = sp_shortest_path(mat, directed=False, unweighted=True)
+    
+    # Global efficiency calculation
+    # 1.0 / distance, treating infinity (unreachable) as 0.0
+    with np.errstate(divide='ignore'):
+        inv_dist = 1.0 / dist
+    inv_dist[~np.isfinite(inv_dist)] = 0.0
+    np.fill_diagonal(inv_dist, 0.0)
+    
+    n = mat.shape[0]
+    return inv_dist.sum() / (n * (n - 1))

@@ -156,14 +156,14 @@ def _train_chrisnet_step(
 
 
 def train_chrisnet(
-        model: ChrisNet,
-        train_dataset: BrainDataset,
-        model_args: ChrisNetArgs,
-        val_dataset: BrainDataset | None = None,
-        fold_id: int | None = None,
-        log_to_mlflow: bool = False,
-        loss_fn: torch.nn.Module | None = None,
-    ) -> ChrisNet:
+    model: ChrisNet,
+    train_dataset: BrainDataset,
+    model_args: ChrisNetArgs,
+    val_dataset: BrainDataset | None = None,
+    fold_id: int | None = None,
+    log_to_mlflow: bool = False,
+    loss_fn: torch.nn.Module | None = None,
+) -> ChrisNet:
     """
     Train ChrisNet generator with optional validation and MLflow logging.
 
