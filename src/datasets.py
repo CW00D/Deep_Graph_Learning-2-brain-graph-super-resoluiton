@@ -1,6 +1,9 @@
 # The necessary classes and functions for loading the datasets in data/ to use
 #   for testing our GNNs
 
+# Standard imports
+from typing import Any
+
 # Third party imports
 import numpy as np
 import pandas as pd
@@ -106,3 +109,16 @@ def _reconstruct_matrices(
         )
 
     return matrices
+
+def load_checkpoint(input_path: str) -> Any:
+    """
+    Loads an object from a NumPy .npy file
+    """
+    # We must set allow_pickle=True to load lists of dicts
+    data = np.load(input_path, allow_pickle=True)
+    
+    # If it's a 0-d array, it's holding our object; [()] extracts it
+    if data.ndim == 0:
+        return data.item()
+
+    return data
