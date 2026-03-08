@@ -51,7 +51,7 @@ def _precompute_gt_topo(
             hr_np.squeeze(0).numpy(),
             args
         )
-        G = to_networkx(padded_hr)
+        G = to_networkx(padded_hr, threshold_pct=args.threshold_pct)
         swi, ge, q = compute_topo_features(G)
         gt_topos.append(
             torch.tensor([swi, ge, q], dtype=torch.float32, device=DEVICE)

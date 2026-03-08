@@ -133,18 +133,24 @@ class Dense(torch.nn.Module):
         return x @ self.weights
 
 
-def to_networkx(A: torch.Tensor) -> nx.Graph:
+def to_networkx(A: torch.Tensor, threshold_pct: float = 80.0) -> nx.Graph:
     """
     Convert a padded HR adjacency tensor to a weighted NetworkX graph,
-    stripping the zero-padded border (26 pixels each side: 320 → 268)
+    stripping the zero-padded border (26 pixels each side: 320 → 268).
+    Entries below the threshold_pct-th percentile of off-diagonal values
+    are zeroed out to keep the graph sparse enough for topology computation.
 
     Params:
         A: HR adjacency matrix of shape (hr_dim, hr_dim), e.g. (320, 320)
+        threshold_pct: Percentile threshold for sparsifying the adjacency matrix
     Returns:
         Weighted undirected NetworkX graph on the 268-node core
     """
-    A_core = A[26:294, 26:294]
-    return nx.from_numpy_array(A_core.detach().cpu().numpy())
+    A_core = A[26:294, 26:294].detach().cpu().numpy()
+    mask = ~np.eye(A_core.shape[0], dtype=bool)
+    threshold = np.percentile(A_core[mask], threshold_pct)
+    A_sparse = np.where(A_core >= threshold, A_core, 0.0)
+    return nx.from_numpy_array(A_sparse)
 
 
 def compute_topo_features(G: nx.Graph) -> tuple[float, float, float]:
@@ -260,6 +266,7 @@ class TopologyAwareDiscriminator(torch.nn.Module):
         super().__init__()
 
         hr_dim = args.hr_dim
+        self.threshold_pct: float = getattr(args, 'threshold_pct', 80.0)
 
         self.dense_1 = Dense(hr_dim * hr_dim + 3, hr_dim, args)
         self.relu_1 = torch.nn.ReLU(inplace=False)
@@ -288,7 +295,7 @@ class TopologyAwareDiscriminator(torch.nn.Module):
         """
         if topo is None:
             with torch.no_grad():
-                G = to_networkx(inputs)
+                G = to_networkx(inputs, threshold_pct=self.threshold_pct)
                 swi, ge, q = compute_topo_features(G)
                 topo = torch.tensor([swi, ge, q], dtype=torch.float32)
 
